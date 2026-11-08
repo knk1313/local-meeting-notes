@@ -5,7 +5,7 @@
 - **Claude Code**: ルート `CLAUDE.md` から `@AGENTS.md` で取り込まれる
 - **OpenAI Codex**: ルート `AGENTS.md` を直接読み込む 
 
-人間 contributor 向けの一般規約 (Issue / PR の出し方など) は [CONTRIBUTING.md](CONTRIBUTING.md) を参照。本ファイルは AI が **コードを書く・直す・出す** 際に踏み外してはいけない事項に絞る。
+本ファイルは AI が **コードを書く・直す・出す** 際に踏み外してはいけない事項に絞る。
 
 ## プロジェクト概要
 
