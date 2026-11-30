@@ -25,10 +25,18 @@ from wav_fixtures import tone, write_float_wav
 def _response(status_code: int) -> SimpleNamespace:
     """SDKの例外が必要とする最小限のHTTPレスポンスを作る。
 
-    SDKの例外はレスポンスの ``request`` / ``status_code`` / ``headers`` しか読まない。
+    SDKの例外はレスポンスの ``request`` / ``status_code`` / ``headers`` を読む。
+    openai 3.60以降は、秘密のヘッダを伏せるために ``request.headers`` と、
+    リダイレクトの履歴 ``history`` / ``next_request`` も読む。
     HTTPクライアント(httpx / httpx2)はSDKの版で入れ替わるため、テストから直接は使わない。
     """
-    return SimpleNamespace(status_code=status_code, headers={}, request=SimpleNamespace(method="POST"))
+    return SimpleNamespace(
+        status_code=status_code,
+        headers={},
+        history=[],
+        next_request=None,
+        request=SimpleNamespace(method="POST", headers={}),
+    )
 
 
 class OpenAiSttErrorTest(unittest.TestCase):
