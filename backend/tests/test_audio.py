@@ -132,7 +132,7 @@ class RecorderFailureTest(unittest.TestCase):
                 exit_code = recorder.record(temporary_path / "recording", 15)
 
             self.assertEqual(exit_code, -6)
-            self.assertIn("NSMicrophoneUsageDescription", recorder.last_error or "")
+            self.assertIn("マイクの許可", recorder.last_error or "")
 
     def test_names_the_signal_for_other_crashes(self) -> None:
         """SIGABRT以外のシグナルで落ちたときは、シグナル名を理由として示す。"""

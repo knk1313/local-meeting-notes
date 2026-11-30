@@ -38,13 +38,10 @@ FORCE_STOP_TIMEOUT_SECONDS = 2.0
 # macOSが録音ヘルパーを強制終了したときの理由。stderrに何も出ないため、こちらで補う。
 # 起動元のターミナルアプリのInfo.plistにマイクの使用目的(NSMicrophoneUsageDescription)が
 # 無いと、macOSは許可ダイアログを出さずにSIGABRTで終了させる。
+# 詳細は ~/Library/Logs/DiagnosticReports/macos-recorder-*.ips に記録される。
 PRIVACY_ABORT_REASON = (
-    "録音ヘルパーがmacOSに強制終了されました (SIGABRT)。"
-    "起動したターミナルアプリにマイクまたは画面収録の利用が許可されていない可能性があります。"
-    "Info.plistにNSMicrophoneUsageDescriptionを持たないターミナルからは許可を求められないため、"
-    "Terminal.appなどから実行するか、システム設定の「プライバシーとセキュリティ」で"
-    "ターミナルアプリにマイクと画面収録を許可してください。"
-    "詳細は ~/Library/Logs/DiagnosticReports/macos-recorder-*.ips に記録されています。"
+    "macOSに強制終了されました。このターミナルはマイクの許可を求められません。"
+    "Terminal.app などから実行してください。"
 )
 
 
