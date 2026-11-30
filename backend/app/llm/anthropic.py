@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -13,56 +14,55 @@ from app.settings import settings
 
 
 PROMPT_PATH = Path(__file__).resolve().parents[1] / "prompts" / "meeting_analysis.md"
-TOOL_NAME = "submit_meeting_analysis"
 
 #: 残高不足を表す Anthropic のエラーメッセージ断片。リトライでは回復しない。
 CREDIT_BALANCE_MESSAGE = "credit balance"
 
-MEETING_ANALYSIS_TOOL = {
-    "name": TOOL_NAME,
-    "description": "会議の要約とタスク抽出の結果を返す。",
-    "input_schema": {
-        "type": "object",
-        "properties": {
-            "summary": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "会議の要点。",
-            },
-            "decisions": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "会議で決定した事項。",
-            },
-            "open_questions": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "会議で未決の事項や確認が必要な事項。",
-            },
-            "tasks": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "title": {"type": "string", "description": "実行する内容。"},
-                        "assignee": {
-                            "type": ["string", "null"],
-                            "description": "担当者。不明な場合は null。",
-                        },
-                        "due_date": {
-                            "type": ["string", "null"],
-                            "description": "期限。不明な場合は null。",
-                        },
-                    },
-                    "required": ["title", "assignee", "due_date"],
-                    "additionalProperties": False,
-                },
-                "description": "会議で合意・依頼された実行タスク。",
-            },
+#: 1回の応答で使える最大トークン数。思考と会議分析結果の両方を含む。
+MAX_TOKENS = 16_000
+
+#: 会議分析結果の JSON Schema。構造化出力 (output_config.format) で返させる。
+MEETING_ANALYSIS_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "会議の要点。",
         },
-        "required": ["summary", "decisions", "open_questions", "tasks"],
-        "additionalProperties": False,
+        "decisions": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "会議で決定した事項。",
+        },
+        "open_questions": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "会議で未決の事項や確認が必要な事項。",
+        },
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "実行する内容。"},
+                    "assignee": {
+                        "type": ["string", "null"],
+                        "description": "担当者。不明な場合は null。",
+                    },
+                    "due_date": {
+                        "type": ["string", "null"],
+                        "description": "期限。不明な場合は null。",
+                    },
+                },
+                "required": ["title", "assignee", "due_date"],
+                "additionalProperties": False,
+            },
+            "description": "会議で合意・依頼された実行タスク。",
+        },
     },
+    "required": ["summary", "decisions", "open_questions", "tasks"],
+    "additionalProperties": False,
 }
 
 
@@ -94,10 +94,14 @@ class ClaudeMeetingAnalyzer(MeetingAnalyzer):
         try:
             response = self._client.messages.create(
                 model=self._model,
-                max_tokens=2_048,
+                # 思考に使うトークンも max_tokens に数えられるため、余裕を持たせる。
+                max_tokens=MAX_TOKENS,
                 messages=[{"role": "user", "content": prompt}],
-                tools=[MEETING_ANALYSIS_TOOL],
-                tool_choice={"type": "tool", "name": TOOL_NAME},
+                # tool_choice でツールを強制する方式は新しいモデルで 400 になるため、
+                # 構造化出力でスキーマどおりの JSON を返させる。
+                output_config={
+                    "format": {"type": "json_schema", "schema": MEETING_ANALYSIS_SCHEMA}
+                },
             )
         except AuthenticationError as exc:
             raise LlmError(
@@ -168,19 +172,33 @@ def _load_prompt(path: Path, transcript: str) -> str:
 
 
 def _to_meeting_analysis(response: Any) -> MeetingAnalysis:
-    """Claudeのtool useレスポンスを会議分析結果へ変換する。"""
-    for block in response.content:
-        if getattr(block, "type", None) != "tool_use":
-            continue
-        if getattr(block, "name", None) != TOOL_NAME:
-            continue
-        return _analysis_from_payload(getattr(block, "input", None))
+    """Claudeの構造化出力レスポンスを会議分析結果へ変換する。"""
+    stop_reason = getattr(response, "stop_reason", None)
+    if stop_reason == "refusal":
+        raise LlmError("Claudeが会議分析を断りました。文字起こしの内容を確認してください。")
+    if stop_reason == "max_tokens":
+        raise LlmError(
+            "Claudeの応答が長さの上限で途中で切れました。"
+            " 会議が長すぎる可能性があります。"
+        )
 
-    raise LlmError("Claudeのレスポンスに会議分析結果が含まれていません。")
+    text = "".join(
+        getattr(block, "text", "")
+        for block in response.content
+        if getattr(block, "type", None) == "text"
+    )
+    if not text.strip():
+        raise LlmError("Claudeのレスポンスに会議分析結果が含まれていません。")
+
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise LlmError("Claudeの会議分析結果をJSONとして読めません。") from exc
+    return _analysis_from_payload(payload)
 
 
 def _analysis_from_payload(payload: Any) -> MeetingAnalysis:
-    """tool useの入力値を検証し、会議分析結果を生成する。"""
+    """構造化出力のJSONを検証し、会議分析結果を生成する。"""
     if not isinstance(payload, Mapping):
         raise LlmError("Claudeの会議分析結果が不正です。")
 
