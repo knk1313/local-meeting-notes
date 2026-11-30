@@ -119,6 +119,49 @@ class RecorderFailureTest(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertIsNone(recorder.last_error)
 
+    def test_explains_abort_by_macos_privacy_check(self) -> None:
+        """stderrに何も出さずSIGABRTで落ちたときは、権限の問題として理由を示す。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            helper = temporary_path / "aborting-recorder"
+            helper.write_text("#!/bin/sh\nkill -ABRT $$\n", encoding="utf-8")
+            helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+            recorder = MacOsAudioRecorder()
+
+            with patch.object(MacOsAudioRecorder, "_build_binary", return_value=helper):
+                exit_code = recorder.record(temporary_path / "recording", 15)
+
+            self.assertEqual(exit_code, -6)
+            self.assertIn("NSMicrophoneUsageDescription", recorder.last_error or "")
+
+    def test_names_the_signal_for_other_crashes(self) -> None:
+        """SIGABRT以外のシグナルで落ちたときは、シグナル名を理由として示す。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            helper = temporary_path / "segfaulting-recorder"
+            helper.write_text("#!/bin/sh\nkill -SEGV $$\n", encoding="utf-8")
+            helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+            recorder = MacOsAudioRecorder()
+
+            with patch.object(MacOsAudioRecorder, "_build_binary", return_value=helper):
+                recorder.record(temporary_path / "recording", 15)
+
+            self.assertEqual(recorder.last_error, "録音ヘルパーがSIGSEGVで異常終了しました。")
+
+    def test_prefers_helper_stderr_over_signal_reason(self) -> None:
+        """ヘルパーが理由を出してから落ちたときは、その理由を優先する。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            helper = temporary_path / "explaining-recorder"
+            helper.write_text('#!/bin/sh\necho "書き出しに失敗しました" >&2\nkill -ABRT $$\n', encoding="utf-8")
+            helper.chmod(helper.stat().st_mode | stat.S_IXUSR)
+            recorder = MacOsAudioRecorder()
+
+            with patch.object(MacOsAudioRecorder, "_build_binary", return_value=helper):
+                recorder.record(temporary_path / "recording", 15)
+
+            self.assertEqual(recorder.last_error, "書き出しに失敗しました")
+
 
 class RecorderStopTest(unittest.TestCase):
     """停止シグナルが取りこぼされても録音が止まることを確認する。"""
