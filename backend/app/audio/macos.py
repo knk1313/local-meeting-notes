@@ -35,6 +35,18 @@ STOP_RETRY_LIMIT = 5
 # SIGTERM で終わらなければ SIGKILL を送る。待ち続けるとCLIが止まったままになるため。
 FORCE_STOP_TIMEOUT_SECONDS = 2.0
 
+# macOSが録音ヘルパーを強制終了したときの理由。stderrに何も出ないため、こちらで補う。
+# 起動元のターミナルアプリのInfo.plistにマイクの使用目的(NSMicrophoneUsageDescription)が
+# 無いと、macOSは許可ダイアログを出さずにSIGABRTで終了させる。
+PRIVACY_ABORT_REASON = (
+    "録音ヘルパーがmacOSに強制終了されました (SIGABRT)。"
+    "起動したターミナルアプリにマイクまたは画面収録の利用が許可されていない可能性があります。"
+    "Info.plistにNSMicrophoneUsageDescriptionを持たないターミナルからは許可を求められないため、"
+    "Terminal.appなどから実行するか、システム設定の「プライバシーとセキュリティ」で"
+    "ターミナルアプリにマイクと画面収録を許可してください。"
+    "詳細は ~/Library/Logs/DiagnosticReports/macos-recorder-*.ips に記録されています。"
+)
+
 
 class MacOsAudioRecorder(AudioRecorder):
     """macOSのシステム音声と既定マイクを録音するプロバイダ。"""
@@ -55,14 +67,20 @@ class MacOsAudioRecorder(AudioRecorder):
         """ネイティブ録音ヘルパーを起動し、停止されるまで待機する。"""
         process = self.start(output_dir, block_seconds)
         try:
-            return process.wait()
+            exit_code = process.wait()
         except KeyboardInterrupt:
             self.request_stop()
-            return process.wait()
+            exit_code = process.wait()
         finally:
             if self._error_reader is not None:
                 self._error_reader.join(timeout=2)
             self._clear_process(process)
+        # シグナルで落ちたときはstderrに理由が出ないため、終了の仕方から理由を補う。
+        if not self._error_lines:
+            reason = _signal_reason(exit_code)
+            if reason is not None:
+                self._error_lines.append(reason)
+        return exit_code
 
     def start(self, output_dir: Path, block_seconds: int) -> subprocess.Popen[bytes]:
         """録音ヘルパーを非同期で起動し、停止用のプロセスを返す。"""
@@ -184,6 +202,19 @@ class MacOsAudioRecorder(AudioRecorder):
         except subprocess.CalledProcessError as exc:
             raise AudioCaptureError("macOS録音ヘルパーのビルドに失敗しました。") from exc
         return BINARY_PATH
+
+
+def _signal_reason(exit_code: int) -> str | None:
+    """シグナルで終了したときの失敗理由を返す。シグナルによる終了でなければNone。"""
+    if exit_code >= 0:
+        return None
+    if exit_code == -signal.SIGABRT:
+        return PRIVACY_ABORT_REASON
+    try:
+        name = signal.Signals(-exit_code).name
+    except ValueError:
+        name = f"シグナル{-exit_code}"
+    return f"録音ヘルパーが{name}で異常終了しました。"
 
 
 def _validate_block_seconds(block_seconds: int) -> None:
