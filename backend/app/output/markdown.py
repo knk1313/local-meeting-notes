@@ -30,11 +30,10 @@ class MeetingMetadata:
 def render_meeting_note(
     metadata: MeetingMetadata,
     analysis: MeetingAnalysis,
-    transcript: str,
     *,
     template_path: Path = TEMPLATE_PATH,
 ) -> str:
-    """メタデータ・会議分析・文字起こしからMarkdown本文を生成する。"""
+    """メタデータと会議分析からMarkdown本文を生成する。文字起こしは含めない。"""
     try:
         template = template_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -49,7 +48,6 @@ def render_meeting_note(
         "decisions": _render_list(analysis.decisions),
         "open_questions": _render_list(analysis.open_questions),
         "tasks": _render_tasks(analysis),
-        "transcript": transcript.strip(),
     }
 
     for name in values:
@@ -57,8 +55,8 @@ def render_meeting_note(
             raise ValueError(f"出力テンプレートに {{{{{name}}}}} がありません: {template_path}")
 
     # 一度の走査で差し込み、差し込んだ文字列を次の置換の対象にしない。
-    # 順に置換すると、要約や会議名に {{transcript}} のような文字列が含まれる場合に、
-    # そこへ文字起こし全文が展開されてしまう。
+    # 順に置換すると、要約や会議名に {{tasks}} のような文字列が含まれる場合に、
+    # そこへ別の欄の内容が展開されてしまう。
     filled = PLACEHOLDER_PATTERN.sub(lambda match: values.get(match.group(1), match.group(0)), template)
     return filled.rstrip() + "\n"
 
@@ -66,12 +64,11 @@ def render_meeting_note(
 def write_meeting_note(
     metadata: MeetingMetadata,
     analysis: MeetingAnalysis,
-    transcript: str,
     *,
     notes_dir: Path | None = None,
 ) -> Path:
     """会議ノートをNOTES_DIRへ書き出し、保存先パスを返す。"""
-    content = render_meeting_note(metadata, analysis, transcript)
+    content = render_meeting_note(metadata, analysis)
     return _write_unique(_destination(notes_dir), metadata, ".md", content)
 
 

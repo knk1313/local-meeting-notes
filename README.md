@@ -38,7 +38,7 @@ python -m app record --title "定例MTG" --participant "田中" --tag project-a
 | `--title` | 会議名。未指定なら日時から自動生成 |
 | `--participant` | 参加者。複数指定可 |
 | `--tag` | タグ。複数指定可 |
-| `--keep-transcript` | 文字起こしだけの `.transcript.txt` もノートの隣に保存する |
+| `--keep-transcript` | 文字起こしだけの `.transcript.txt` もノートの隣に保存する（会議ノートには文字起こしを載せない） |
 | `--transcribe-only` | 文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは `notes/` に `.transcript.txt` として保存され、あとから `python -m app note` で会議ノートにできる |
 
 ### 音声ファイルから作る
@@ -107,11 +107,6 @@ tags: [meeting, project-...]
 
 - [ ] タスク1（担当: ..., 期限: ...）
 - [ ] タスク2
-
-## 文字起こし
-
-[A] 0.00s–12.50s: ...
-[B] 12.75s–30.00s: ...
 ```
 
 ## ディレクトリ構成

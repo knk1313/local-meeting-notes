@@ -19,11 +19,10 @@ class RenderMeetingNoteTest(unittest.TestCase):
         return render_meeting_note(
             MeetingMetadata(title=title, date=date(2026, 9, 28)),
             analysis,
-            "[A] 0.00s–1.00s: 文字起こし本文です",
         )
 
     def test_writes_each_section(self) -> None:
-        """要約・決定事項・タスク・文字起こしをそれぞれの位置へ差し込む。"""
+        """要約・決定事項・タスクをそれぞれの位置へ差し込み、文字起こしの欄は作らない。"""
         note = self._render(
             MeetingAnalysis(
                 summary=["範囲を確認した。"],
@@ -36,22 +35,22 @@ class RenderMeetingNoteTest(unittest.TestCase):
         self.assertIn('title: "定例MTG"', note)
         self.assertIn("- 範囲を確認した。", note)
         self.assertIn("- [ ] 仕様書を作成する（担当: 田中、期限: 次回）", note)
-        self.assertIn("[A] 0.00s–1.00s: 文字起こし本文です", note)
+        self.assertNotIn("## 文字起こし", note)
 
     def test_does_not_expand_placeholders_inside_values(self) -> None:
         """差し込んだ文字列の中のプレースホルダは展開しない。"""
         note = self._render(
             MeetingAnalysis(
-                summary=["{{transcript}} の扱いについて話した。"],
-                decisions=[],
+                summary=["{{decisions}} の扱いについて話した。"],
+                decisions=["仕様書を作る。"],
                 open_questions=[],
                 tasks=[],
             )
         )
 
         summary_section = note.split("### 決定事項")[0]
-        self.assertIn("{{transcript}} の扱いについて話した。", summary_section)
-        self.assertNotIn("文字起こし本文です", summary_section)
+        self.assertIn("{{decisions}} の扱いについて話した。", summary_section)
+        self.assertNotIn("仕様書を作る。", summary_section)
 
 
 class WriteTranscriptTest(unittest.TestCase):

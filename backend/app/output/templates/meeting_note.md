@@ -20,7 +20,3 @@ tags: {{tags}}
 ## タスク
 
 {{tasks}}
-
-## 文字起こし
-
-{{transcript}}

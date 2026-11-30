@@ -538,7 +538,7 @@ def _write_analysis_result(
     analysis = meeting_analyzer.analyze(transcript)
 
     report_status("Markdownを書き出し中...")
-    output_path = write_meeting_note(_metadata(args), analysis, transcript, notes_dir=notes_dir)
+    output_path = write_meeting_note(_metadata(args), analysis, notes_dir=notes_dir)
 
     if args.keep_transcript:
         transcript_path = output_path.with_suffix(".transcript.txt")

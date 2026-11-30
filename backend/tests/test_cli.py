@@ -48,8 +48,12 @@ class FakeSttProvider(SttProvider):
 class FakeAnalyzer:
     """外部APIを呼ばずに会議分析結果を返すテスト用分析器。"""
 
+    def __init__(self) -> None:
+        self.transcripts: list[str] = []
+
     def analyze(self, transcript: str) -> MeetingAnalysis:
-        """固定の会議分析結果を返す。"""
+        """受け取った文字起こしを記録し、固定の会議分析結果を返す。"""
+        self.transcripts.append(transcript)
         return MeetingAnalysis(
             summary=["資料作成について確認した。"],
             decisions=["次回までに資料を作成する。"],
@@ -414,6 +418,7 @@ class CliTest(unittest.TestCase):
             recording_dir = temporary_path / "recording"
             notes_dir = temporary_path / "notes"
             provider = RecordingSttProvider()
+            analyzer = FakeAnalyzer()
             args = argparse.Namespace(title="一括文字起こし", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
 
             with patch("app.cli._resolve_recording_output_dir", return_value=recording_dir):
@@ -421,14 +426,15 @@ class CliTest(unittest.TestCase):
                     args,
                     recorder=FakeMeetingRecorder(),
                     stt_provider=provider,
-                    analyzer=FakeAnalyzer(),
+                    analyzer=analyzer,
                     notes_dir=notes_dir,
                 )
 
             self.assertEqual(exit_code, 0)
             self.assertEqual([path.name for path in provider.paths], [RECORDING_FILENAME])
+            self.assertEqual(analyzer.transcripts, ["[A] 0.00s–1.00s: recording"])
             note = next(notes_dir.glob("*.md")).read_text(encoding="utf-8")
-            self.assertIn("[A] 0.00s–1.00s: recording", note)
+            self.assertNotIn("## 文字起こし", note)
 
     def test_run_record_keeps_transcript_before_summarizing(self) -> None:
         """要約が失敗しても作り直せるよう、文字起こしを録音ディレクトリへ残す。"""
@@ -563,12 +569,13 @@ class CliTest(unittest.TestCase):
         """スリープなどで通信が切れても、送り直して文字起こしを完了させる。"""
         provider = DisconnectingSttProvider(failures=2)
 
-        exit_code, statuses, notes_dir, _recording_dir = self._run_record(FakeMeetingRecorder(), provider)
+        exit_code, statuses, notes_dir, recording_dir = self._run_record(FakeMeetingRecorder(), provider)
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(provider.calls, 3)
         self.assertTrue(any("後に送り直します" in status for status in statuses))
-        self.assertIn("再開後の発言", next(notes_dir.glob("*.md")).read_text(encoding="utf-8"))
+        self.assertTrue(any(notes_dir.glob("*.md")))
+        self.assertIn("再開後の発言", (recording_dir / TRANSCRIPT_FILENAME).read_text(encoding="utf-8"))
 
     @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
     def test_gives_up_when_connection_does_not_come_back(self) -> None:
@@ -664,10 +671,11 @@ class CliTest(unittest.TestCase):
             transcript_path.write_text("[A] 0.00s–1.00s: 復旧テストです\n", encoding="utf-8")
             args = build_note_parser().parse_args([str(transcript_path), "--title", "復旧した会議"])
 
-            note_path = run_note(args, analyzer=FakeAnalyzer(), notes_dir=temporary_path / "notes")
+            analyzer = FakeAnalyzer()
+            note_path = run_note(args, analyzer=analyzer, notes_dir=temporary_path / "notes")
 
             self.assertIn("復旧した会議", note_path.read_text(encoding="utf-8"))
-            self.assertIn("[A] 0.00s–1.00s: 復旧テストです", note_path.read_text(encoding="utf-8"))
+            self.assertEqual(analyzer.transcripts, ["[A] 0.00s–1.00s: 復旧テストです"])
 
     def test_record_parser_accepts_transcribe_only(self) -> None:
         """録音コマンドで、文字起こしで止める指定を受け付ける。"""
