@@ -25,6 +25,15 @@ MAX_TOKENS = 16_000
 MEETING_ANALYSIS_SCHEMA = {
     "type": "object",
     "properties": {
+        "title": {
+            "type": ["string", "null"],
+            "description": "内容から付けた短い会議名。判断できない場合は null。",
+        },
+        "participants": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "発言から名前が分かる参加者。話者ラベルは含めない。",
+        },
         "summary": {
             "type": "array",
             "items": {"type": "string"},
@@ -61,7 +70,7 @@ MEETING_ANALYSIS_SCHEMA = {
             "description": "会議で合意・依頼された実行タスク。",
         },
     },
-    "required": ["summary", "decisions", "open_questions", "tasks"],
+    "required": ["title", "participants", "summary", "decisions", "open_questions", "tasks"],
     "additionalProperties": False,
 }
 
@@ -208,7 +217,21 @@ def _analysis_from_payload(payload: Any) -> MeetingAnalysis:
         decisions=_string_list(payload.get("decisions"), "decisions"),
         open_questions=_string_list(payload.get("open_questions"), "open_questions"),
         tasks=tasks,
+        title=_optional_title(payload.get("title")),
+        # 会議名・参加者は補助の情報なので、欠けていても要約は捨てない。
+        participants=[
+            name.strip() for name in _string_list(payload.get("participants", []), "participants") if name.strip()
+        ],
     )
+
+
+def _optional_title(value: Any) -> str | None:
+    """推定した会議名を検証する。空や欠落は「推定できなかった」として扱う。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise LlmError("Claudeの title が不正です。")
+    return value.strip() or None
 
 
 def _string_list(value: Any, field_name: str) -> list[str]:

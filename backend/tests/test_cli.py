@@ -22,6 +22,7 @@ from app.cli import (
     NoSpeechError,
     build_note_parser,
     build_record_parser,
+    ask_missing_meeting_info,
     format_transcript,
     main,
     resolve_meeting_time,
@@ -62,6 +63,20 @@ class FakeAnalyzer:
             decisions=["次回までに資料を作成する。"],
             open_questions=[],
             tasks=[Task(title="資料を作成する", assignee="A", due_date="次回会議")],
+        )
+
+
+class FixedAnalyzer:
+    """推定した会議名・参加者を含む、固定の会議分析結果を返すテスト用分析器。"""
+
+    def __init__(self, *, title: str | None, participants: list[str]) -> None:
+        self._title = title
+        self._participants = participants
+
+    def analyze(self, transcript: str) -> MeetingAnalysis:
+        """要約は空のまま、推定した会議名と参加者だけを返す。"""
+        return MeetingAnalysis(
+            summary=[], decisions=[], open_questions=[], tasks=[], title=self._title, participants=self._participants
         )
 
 
@@ -350,6 +365,8 @@ class CliTest(unittest.TestCase):
             with (
                 patch("app.cli.settings", replace(settings, openai_api_key="test-key")),
                 patch("app.cli.create_default_analyzer", MagicMock()),
+                # 端末から実行しても入力待ちで止まらないよう、尋ねる処理を素通りさせる。
+                patch("app.cli.sys.stdin.isatty", return_value=False),
             ):
                 exit_code = main([str(path)])
 
@@ -750,6 +767,105 @@ class CliTest(unittest.TestCase):
 
             self.assertEqual(meeting_time.date, date(2026, 10, 5))
             self.assertFalse(meeting_time.certain)
+
+    def test_asks_meeting_name_and_participants_when_not_given(self) -> None:
+        """引数に無い会議名と参加者を尋ね、「、」区切りの参加者を分ける。"""
+        args = build_record_parser().parse_args([])
+        answers = iter(["週次定例", "田中 太郎、佐藤,鈴木"])
+
+        asked = ask_missing_meeting_info(args, input_fn=lambda prompt: next(answers), interactive=True)
+
+        self.assertEqual(asked.title, "週次定例")
+        self.assertEqual(asked.participants, ["田中 太郎", "佐藤", "鈴木"])
+
+    def test_empty_answers_leave_fields_for_inference(self) -> None:
+        """Enterだけなら空のまま返し、要約時の推定に任せる。"""
+        args = build_record_parser().parse_args([])
+
+        asked = ask_missing_meeting_info(args, input_fn=lambda prompt: "", interactive=True)
+
+        self.assertIsNone(asked.title)
+        self.assertEqual(asked.participants, [])
+
+    def test_does_not_ask_for_fields_given_as_arguments(self) -> None:
+        """引数で指定した項目は尋ねない。"""
+        args = build_record_parser().parse_args(["--title", "定例MTG", "--participant", "田中"])
+        prompts: list[str] = []
+
+        asked = ask_missing_meeting_info(
+            args, input_fn=lambda prompt: prompts.append(prompt) or "", interactive=True
+        )
+
+        self.assertEqual(prompts, [])
+        self.assertEqual((asked.title, asked.participants), ("定例MTG", ["田中"]))
+
+    def test_does_not_ask_when_not_run_from_terminal(self) -> None:
+        """端末から実行していなければ尋ねず、そのまま推定に任せる。"""
+        args = build_record_parser().parse_args([])
+
+        def fail(prompt: str) -> str:
+            raise AssertionError("尋ねてはいけない")
+
+        self.assertIs(ask_missing_meeting_info(args, input_fn=fail, interactive=False), args)
+
+    def test_closed_input_is_treated_as_skipped(self) -> None:
+        """入力が閉じていても止まらず、省略として扱う。"""
+        args = build_record_parser().parse_args([])
+
+        def closed(prompt: str) -> str:
+            raise EOFError
+
+        asked = ask_missing_meeting_info(args, input_fn=closed, interactive=True)
+
+        self.assertEqual((asked.title, asked.participants), (None, []))
+
+    def test_uses_inferred_name_and_participants_when_not_given(self) -> None:
+        """会議名・参加者が無ければ、要約時に推定した値でノートを作る。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            transcript_path = temporary_path / "2026-12-01-x.transcript.txt"
+            transcript_path.write_text("[A] 0.00s–1.00s: 田中です\n", encoding="utf-8")
+            args = argparse.Namespace(
+                transcript_path=transcript_path, title=None, participants=[], tags=[], keep_transcript=False, date=None
+            )
+            analyzer = FixedAnalyzer(title="新機能の仕様確認", participants=["田中", "佐藤"])
+
+            note_path = run_note(args, analyzer=analyzer, notes_dir=temporary_path / "notes")
+
+            note = note_path.read_text(encoding="utf-8")
+            self.assertEqual(note_path.name, "2026-12-01-新機能の仕様確認.md")
+            self.assertIn('participants: ["田中", "佐藤"]', note)
+
+    def test_given_name_and_participants_win_over_inferred(self) -> None:
+        """指定した会議名・参加者は、推定した値より優先する。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            transcript_path = temporary_path / "2026-12-01-x.transcript.txt"
+            transcript_path.write_text("[A] 0.00s–1.00s: 田中です\n", encoding="utf-8")
+            args = argparse.Namespace(
+                transcript_path=transcript_path, title="定例MTG", participants=["鈴木"], tags=[], keep_transcript=False, date=None
+            )
+            analyzer = FixedAnalyzer(title="新機能の仕様確認", participants=["田中"])
+
+            note_path = run_note(args, analyzer=analyzer, notes_dir=temporary_path / "notes")
+
+            self.assertEqual(note_path.name, "2026-12-01-定例MTG.md")
+            self.assertIn('participants: ["鈴木"]', note_path.read_text(encoding="utf-8"))
+
+    def test_falls_back_to_date_title_when_nothing_is_inferred(self) -> None:
+        """推定もできなければ、これまでどおり日時から会議名を作る。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            transcript_path = temporary_path / "data" / "recordings_20261201093000" / TRANSCRIPT_FILENAME
+            transcript_path.parent.mkdir(parents=True)
+            transcript_path.write_text("[A] 0.00s–1.00s: 発言\n", encoding="utf-8")
+            args = argparse.Namespace(
+                transcript_path=transcript_path, title=None, participants=[], tags=[], keep_transcript=False, date=None
+            )
+
+            note_path = run_note(args, analyzer=FixedAnalyzer(title=None, participants=[]), notes_dir=temporary_path / "notes")
+
+            self.assertEqual(note_path.name, "2026-12-01-meeting-20261201-093000.md")
 
     def test_record_parser_accepts_transcribe_only(self) -> None:
         """録音コマンドで、文字起こしで止める指定を受け付ける。"""

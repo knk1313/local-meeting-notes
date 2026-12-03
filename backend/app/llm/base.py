@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 class LlmError(RuntimeError):
@@ -27,6 +27,10 @@ class MeetingAnalysis:
     decisions: list[str]
     open_questions: list[str]
     tasks: list[Task]
+    #: 内容から推定した会議名。判断できない場合はNone。会議名の指定が無いときに使う。
+    title: str | None = None
+    #: 発言から根拠をもって分かった参加者名。参加者の指定が無いときに使う。
+    participants: list[str] = field(default_factory=list)
 
 
 class MeetingAnalyzer(ABC):
