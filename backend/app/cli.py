@@ -21,9 +21,22 @@ from app.audio.level import is_silent
 from app.audio.wav import WavInfo, read_info
 from app.audio.split import split_for_transcription
 from app.llm import LlmError, MeetingAnalysis, MeetingAnalyzer, create_default_analyzer
-from app.output import MeetingMetadata, write_meeting_note, write_transcript
+from app.output import (
+    AUDIO_DIRNAME,
+    KINDS,
+    SUMMARIES_DIRNAME,
+    TRANSCRIPTS_DIRNAME,
+    MeetingFiles,
+    MeetingMetadata,
+    align_meeting_files,
+    files_for_transcript,
+    month_directory,
+    reserve_meeting_files,
+    write_meeting_note,
+    write_transcript,
+)
 from app.power import prevent_idle_sleep
-from app.settings import PROJECT_ROOT, settings
+from app.settings import settings
 from app.stt import ProgressCallback, Segment, SttConnectionError, SttError, SttProvider
 from app.stt.openai import MAX_FILE_SIZE_BYTES, OpenAiSttProvider
 
@@ -38,16 +51,10 @@ PROGRESS_INTERVAL_SECONDS = 30
 #: PCを閉じてスリープすると通信が切れる。開いたあとネットワークが戻るまで待てるよう、間隔を延ばしていく。
 RETRY_DELAYS_SECONDS = (5, 15, 30, 60, 120, 300, 300)
 
-#: 録音ヘルパーが書き出す、会議全体の音声ファイル名。
+#: 録音ヘルパーが書き出す、会議全体の音声ファイル名。録音後に ``NOTES_DIR/audio/YYYY-MM/`` へ移す。
 RECORDING_FILENAME = "recording.wav"
 
-#: 文字起こし全文を残すファイル名。要約が失敗しても会議ノートを作り直せるようにする。
-TRANSCRIPT_FILENAME = "transcript.txt"
-
-#: 録音ディレクトリ名（``recordings_YYYYMMDDHHMMSS``）。録音を始めた日時を読み取る。
-RECORDING_DIR_PATTERN = re.compile(r"^recordings_(\d{14})$")
-
-#: ``YYYY-MM-DD-会議名`` のように日付で始まるファイル名。文字起こしだけを保存したファイルがこの形になる。
+#: ``YYYY-MM-DD-会議名`` のように日付で始まるファイル名。NOTES_DIR に保存した文字起こしと録音がこの形になる。
 DATED_FILENAME_PATTERN = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 
 #: 参加者の入力を区切る文字。名前の中の空白（「田中 太郎」）は区切らない。
@@ -82,7 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
 def build_note_parser() -> argparse.ArgumentParser:
     """保存済み文字起こしから会議ノートを作るコマンドの引数パーサーを作成する。"""
     parser = argparse.ArgumentParser(
-        description="録音中に保存した文字起こし(transcript.txt)から会議ノートを生成します。"
+        description="保存した文字起こし(NOTES_DIR/transcripts/YYYY-MM/*.transcript.txt)から会議ノートを生成します。"
     )
     parser.add_argument(
         "transcript_path", type=Path, metavar="TRANSCRIPT_PATH", help="文字起こしファイルのパス"
@@ -94,7 +101,7 @@ def build_note_parser() -> argparse.ArgumentParser:
 def build_record_parser() -> argparse.ArgumentParser:
     """macOS録音コマンド用の引数パーサーを作成する。"""
     parser = argparse.ArgumentParser(
-        description="Macのシステム音声と既定マイクを録音し、停止後に文字起こしと会議ノートを生成します。"
+        description="Macのシステム音声と既定マイクを録音し、停止後に文字起こしと会議ノートを生成します。録音・文字起こし・会議ノートは NOTES_DIR に保存します。"
     )
     _add_metadata_arguments(parser)
     _add_transcribe_only_argument(parser)
@@ -118,11 +125,6 @@ def _add_metadata_arguments(parser: argparse.ArgumentParser) -> None:
         "--tag", dest="tags", action="append", default=[], metavar="TAG", help="タグ（複数指定可）"
     )
     parser.add_argument(
-        "--keep-transcript",
-        action="store_true",
-        help="文字起こしだけの .transcript.txt も NOTES_DIR/transcripts/YYYY-MM/ に保存する",
-    )
-    parser.add_argument(
         "--date",
         type=_parse_date,
         metavar="YYYY-MM-DD",
@@ -143,7 +145,7 @@ def _add_transcribe_only_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--transcribe-only",
         action="store_true",
-        help="文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは NOTES_DIR/transcripts/YYYY-MM/ に .transcript.txt として保存する",
+        help="文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは要約するときと同じく NOTES_DIR/transcripts/YYYY-MM/ に保存する",
     )
 
 
@@ -171,28 +173,15 @@ def resolve_meeting_time(args: argparse.Namespace, source_path: Path | None = No
     次の順に調べ、最初に分かったものを使う。
 
     1. ``--date`` の指定
-    2. ``recordings_YYYYMMDDHHMMSS`` の録音ディレクトリ名（録音を始めた日時）
-    3. ``YYYY-MM-DD`` で始まるファイル名（``--transcribe-only`` で保存した文字起こし）
-    4. ファイルの更新日時（録音を書き終えた日時に近い）
-    5. いずれも無ければ今日
+    2. ``YYYY-MM-DD`` で始まるファイル名（NOTES_DIR に保存した文字起こしと録音）
+    3. ファイルの更新日時（録音を書き終えた日時に近い）
+    4. いずれも無ければ今日
     """
     explicit = getattr(args, "date", None)
     if explicit is not None:
         return MeetingTime(date=explicit, started_at=None, source="--date の指定", certain=True)
 
     if source_path is not None:
-        for directory in (source_path, *source_path.parents):
-            match = RECORDING_DIR_PATTERN.match(directory.name)
-            if match is None:
-                continue
-            try:
-                started_at = datetime.strptime(match.group(1), "%Y%m%d%H%M%S")
-            except ValueError:
-                break
-            return MeetingTime(
-                date=started_at.date(), started_at=started_at, source="録音ディレクトリ名", certain=True
-            )
-
         match = DATED_FILENAME_PATTERN.match(source_path.name)
         if match is not None:
             try:
@@ -282,8 +271,12 @@ def run_pipeline(
     analyzer: MeetingAnalyzer | None = None,
     notes_dir: Path | None = None,
 ) -> Path:
-    """文字起こしから要約、Markdown出力までを順に実行する。"""
+    """文字起こしから要約、Markdown出力までを順に実行する。
+
+    文字起こしは要約の前に ``NOTES_DIR/transcripts/YYYY-MM/`` へ保存する。音声ファイルは元の場所に残し、コピーしない。
+    """
     _ensure_providers_configured(stt_provider, analyzer, transcribe_only=args.transcribe_only)
+    notes_root = notes_dir or settings.notes_dir
     audio_path = args.audio_path.expanduser()
     # 推測した日付は、料金のかかる文字起こしの前に知らせる。違えば止めて --date で指定し直せる。
     meeting_time = resolve_meeting_time(args, audio_path)
@@ -300,10 +293,18 @@ def run_pipeline(
     if not transcript:
         raise NoSpeechError("文字起こし結果が空でした。会議ノートは作成しません。")
 
+    # 要約に失敗しても文字起こしから作り直せるよう、先に保存する。
+    metadata = _metadata(args, meeting_time)
+    kinds = (TRANSCRIPTS_DIRNAME,) if args.transcribe_only else (SUMMARIES_DIRNAME, TRANSCRIPTS_DIRNAME)
+    files = reserve_meeting_files(metadata, notes_dir=notes_root, kinds=kinds)
+    write_transcript(metadata, transcript, path=files.transcript)
+    print(f"文字起こしを保存しました: {files.transcript}")
+
     if args.transcribe_only:
-        return _write_transcript_only(args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir)
+        _report_transcribe_only(files.transcript, print)
+        return files.transcript
     return _write_analysis_result(
-        args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir, analyzer=analyzer
+        args, transcript, meeting_time, notes_dir=notes_root, analyzer=analyzer, files=files
     )
 
 
@@ -313,8 +314,13 @@ def run_note(
     analyzer: MeetingAnalyzer | None = None,
     notes_dir: Path | None = None,
 ) -> Path:
-    """録音時に保存した文字起こしから、会議ノートを作り直す。"""
+    """保存した文字起こしから、会議ノートを作り直す。
+
+    ``NOTES_DIR/transcripts/YYYY-MM/`` の文字起こしなら、要約を同じ名前で保存し、
+    会議名が変わったときは文字起こしと録音の名前も合わせる。
+    """
     _ensure_analyzer_configured(analyzer)
+    notes_root = notes_dir or settings.notes_dir
     transcript_path = args.transcript_path.expanduser()
     transcript = transcript_path.read_text(encoding="utf-8").strip()
     if not transcript:
@@ -324,7 +330,12 @@ def run_note(
     meeting_time = resolve_meeting_time(args, transcript_path)
     _report_meeting_time(meeting_time, print)
     return _write_analysis_result(
-        args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir, analyzer=analyzer
+        args,
+        transcript,
+        meeting_time,
+        notes_dir=notes_root,
+        analyzer=analyzer,
+        files=files_for_transcript(transcript_path, notes_dir=notes_root),
     )
 
 
@@ -337,8 +348,13 @@ def run_record(
     notes_dir: Path | None = None,
     on_status: Callable[[str], None] | None = None,
 ) -> int:
-    """録音を1ファイルとして取り、停止後にまとめて文字起こしして会議ノートを保存する。"""
+    """録音を1ファイルとして取り、停止後にまとめて文字起こしして会議ノートを保存する。
+
+    録音・文字起こし・要約は、それぞれ ``NOTES_DIR/audio``・``transcripts``・``summaries`` の
+    ``YYYY-MM/`` に、同じ名前（拡張子だけ違う）で保存する。
+    """
     _ensure_providers_configured(stt_provider, analyzer, transcribe_only=args.transcribe_only)
+    notes_root = notes_dir or settings.notes_dir
     # 日をまたいで録音・文字起こしをしても、録音を始めた日の会議として保存する。
     started_at = datetime.now()
     meeting_time = (
@@ -346,8 +362,9 @@ def run_record(
         if getattr(args, "date", None) is not None
         else MeetingTime(date=started_at.date(), started_at=started_at, source="録音の開始日時", certain=True)
     )
-    output_dir = _resolve_recording_output_dir()
-    recording_path = output_dir / RECORDING_FILENAME
+    # 録音中は、会議名が決まる前なので作業用のディレクトリに書く。秒まで含めて、録り直しと重ならないようにする。
+    work_dir = _recording_work_dir(notes_root, meeting_time, started_at)
+    recording_path = work_dir / RECORDING_FILENAME
     active_recorder = recorder if recorder is not None else MacOsAudioRecorder()
 
     def report_status(message: str) -> None:
@@ -355,13 +372,14 @@ def run_record(
         if on_status is not None:
             on_status(message)
 
-    report_status(f"録音セッションの出力先: {output_dir}")
+    report_status(f"保存先: {notes_root}")
     report_status("録音中... 停止すると文字起こしと会議ノートを生成します。")
-    exit_code = active_recorder.record(output_dir, settings.recording_block_seconds)
+    exit_code = active_recorder.record(work_dir, settings.recording_block_seconds)
 
     # 権限拒否や画面スリープによる中断は、録音ヘルパーのstderrにしか理由が出ない。
     reason = active_recorder.last_error or f"終了コード {exit_code}"
     if exit_code != EXIT_SUCCESS and not recording_path.is_file():
+        _remove_directory(work_dir, notes_root, report_status)
         report_status(f"録音に失敗しました: {reason}")
         return EXIT_FAILED
     if exit_code != EXIT_SUCCESS:
@@ -370,47 +388,49 @@ def run_record(
         report_status(f"録音は途中で終了しましたが、取得できた{recorded}から会議ノートを作成します。")
 
     if not recording_path.is_file() or is_silent(recording_path):
-        _discard_recording(output_dir, report_status)
+        _remove_directory(work_dir, notes_root, report_status)
         report_status("発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
         return EXIT_NO_SPEECH
+
+    kinds = (TRANSCRIPTS_DIRNAME, AUDIO_DIRNAME) if args.transcribe_only else KINDS
+    files = reserve_meeting_files(_metadata(args, meeting_time), notes_dir=notes_root, kinds=kinds)
+    recording_path.replace(files.audio)
+    _remove_directory(work_dir, notes_root, report_status)
+    report_status(f"録音を保存しました: {files.audio}")
 
     report_status("文字起こし中...")
     transcription_started = time.monotonic()
     provider = stt_provider if stt_provider is not None else OpenAiSttProvider()
-    transcript_path = output_dir / TRANSCRIPT_FILENAME
 
     def keep_segments(segments: list[Segment]) -> None:
         # 途中で失敗しても取得済みを失わないよう、断片ごとに書き足す。
-        _append_transcript(transcript_path, segments)
+        _append_transcript(files.transcript, segments)
 
     try:
-        segments = _transcribe_audio(
-            recording_path, provider, report_status=report_status, on_part=keep_segments
-        )
+        segments = _transcribe_audio(files.audio, provider, report_status=report_status, on_part=keep_segments)
     except SttError as exc:
         # 録音も、途中までの文字起こしも残す。どちらからでもやり直せる。
-        report_status(_transcription_failure_message(exc, recording_path, transcript_path))
+        report_status(_transcription_failure_message(exc, files.audio, files.transcript))
         return EXIT_FAILED
 
     transcript = format_transcript(segments)
     if not transcript:
-        _discard_recording(output_dir, report_status)
+        _discard_files(files, notes_root, report_status)
         report_status("発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
         return EXIT_NO_SPEECH
 
-    report_status(f"文字起こしを保存しました: {transcript_path}（所要 {_elapsed(transcription_started)}）")
+    report_status(f"文字起こしを保存しました: {files.transcript}（所要 {_elapsed(transcription_started)}）")
     if args.transcribe_only:
-        _write_transcript_only(
-            args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir, report_status=report_status
-        )
+        _report_transcribe_only(files.transcript, report_status)
         return EXIT_SUCCESS
     _write_analysis_result(
         args,
         transcript,
         meeting_time,
-        notes_dir=notes_dir or settings.notes_dir,
+        notes_dir=notes_root,
         analyzer=analyzer,
         report_status=report_status,
+        files=files,
     )
     return EXIT_SUCCESS
 
@@ -639,43 +659,49 @@ def _transcription_failure_message(error: SttError, recording_path: Path, transc
     return "\n".join(lines)
 
 
-def _discard_recording(output_dir: Path, report_status: Callable[[str], None]) -> None:
-    """会議ノートにならなかった録音データを削除する。失敗しても処理は続ける。"""
-    if not output_dir.exists():
-        return
-    try:
-        shutil.rmtree(output_dir)
-    except OSError as exc:
-        report_status(f"録音データを削除できませんでした: {output_dir}（{exc}）")
+def _recording_work_dir(notes_dir: Path, meeting_time: MeetingTime, started_at: datetime) -> Path:
+    """録音中に使う作業用ディレクトリを返す。録音の保存先と同じ月のディレクトリの中に作る。"""
+    month = month_directory(notes_dir, AUDIO_DIRNAME, meeting_time.date)
+    return month / started_at.strftime(".recording-%Y%m%d%H%M%S")
 
 
-def _resolve_recording_output_dir() -> Path:
-    """録音出力先を解決し、開始日時付きのディレクトリ名を生成する。
+def _remove_directory(directory: Path, notes_dir: Path, report_status: Callable[[str], None]) -> None:
+    """録音の作業用ディレクトリを削除する。失敗しても処理は続ける。"""
+    if directory.exists():
+        try:
+            shutil.rmtree(directory)
+        except OSError as exc:
+            report_status(f"録音データを削除できませんでした: {directory}（{exc}）")
+            return
+    _prune_empty_directories(directory.parent, notes_dir)
 
-    秒まで含める。同じ分に録り直すと、前の録音の音声を上書きし、
-    文字起こしを書き足し、無音判定で丸ごと削除してしまうため。
-    """
-    directory_name = datetime.now().strftime("recordings_%Y%m%d%H%M%S")
-    return PROJECT_ROOT / "data" / directory_name
+
+def _discard_files(files: MeetingFiles, notes_dir: Path, report_status: Callable[[str], None]) -> None:
+    """会議ノートにならなかった録音と文字起こしを削除する。失敗しても処理は続ける。"""
+    for path in (files.audio, files.transcript):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            report_status(f"録音データを削除できませんでした: {path}（{exc}）")
+    for path in (files.summary, files.transcript, files.audio):
+        _prune_empty_directories(path.parent, notes_dir)
 
 
-def _write_transcript_only(
-    args: argparse.Namespace,
-    transcript: str,
-    meeting_time: MeetingTime,
-    *,
-    notes_dir: Path,
-    report_status: Callable[[str], None] = print,
-) -> Path:
-    """要約を行わずに文字起こしだけを保存し、あとから会議ノートを作る手順を案内する。"""
-    metadata = _metadata(args, meeting_time)
-    output_path = write_transcript(metadata, transcript, notes_dir=notes_dir)
-    report_status(f"文字起こしを保存しました: {output_path}")
-    report_status(
-        "要約は行っていません。"
-        f'`python -m app note {output_path} --title "{metadata.title}"` で会議ノートを作れます。'
-    )
-    return output_path
+def _prune_empty_directories(directory: Path, notes_dir: Path) -> None:
+    """空になった月や種類のディレクトリを、NOTES_DIR の手前まで消す。中身があれば残す。"""
+    root = notes_dir.resolve()
+    current = directory.resolve()
+    while current != root and root in current.parents:
+        try:
+            current.rmdir()
+        except OSError:
+            return
+        current = current.parent
+
+
+def _report_transcribe_only(transcript_path: Path, report_status: Callable[[str], None]) -> None:
+    """要約をしなかったことと、あとから会議ノートを作る手順を知らせる。"""
+    report_status(f"要約は行っていません。`python -m app note {transcript_path}` で会議ノートを作れます。")
 
 
 def _metadata(
@@ -723,8 +749,13 @@ def _write_analysis_result(
     notes_dir: Path,
     analyzer: MeetingAnalyzer | None,
     report_status: Callable[[str], None] = print,
+    files: MeetingFiles | None = None,
 ) -> Path:
-    """文字起こし全文を分析して会議ノートを保存する。"""
+    """文字起こし全文を分析して会議ノートを保存する。
+
+    ``files`` を渡すと、要約を文字起こし・録音と同じ名前で保存する。
+    会議名が内容から決まったときは、文字起こしと録音もその名前へ移す。
+    """
     report_status("要約・タスクを抽出中...")
     started = time.monotonic()
     meeting_analyzer = analyzer if analyzer is not None else create_default_analyzer()
@@ -733,11 +764,16 @@ def _write_analysis_result(
     _report_inferred_info(args, analysis, report_status)
     report_status("Markdownを書き出し中...")
     metadata = _metadata(args, meeting_time, analysis)
-    output_path = write_meeting_note(metadata, analysis, notes_dir=notes_dir)
 
-    if args.keep_transcript:
-        transcript_path = write_transcript(metadata, transcript, notes_dir=notes_dir)
-        report_status(f"文字起こしを保存しました: {transcript_path}")
+    summary_path: Path | None = None
+    if files is not None:
+        aligned = align_meeting_files(files, metadata, notes_dir=notes_dir)
+        if aligned != files:
+            report_status(f"文字起こしと録音を会議名に合わせて移しました: {aligned.transcript}")
+        # 同じ文字起こしから作り直したときは、前の会議ノートを上書きせず連番を付ける。
+        if not aligned.summary.exists():
+            summary_path = aligned.summary
+    output_path = write_meeting_note(metadata, analysis, notes_dir=notes_dir, path=summary_path)
 
     report_status(f"会議ノートを保存しました: {output_path}（要約の所要 {_elapsed(started)}）")
     return output_path

@@ -18,7 +18,6 @@ from app.cli import (
     _transcribe_audio,
     EXIT_NO_SPEECH,
     RECORDING_FILENAME,
-    TRANSCRIPT_FILENAME,
     NoSpeechError,
     build_note_parser,
     build_record_parser,
@@ -36,6 +35,21 @@ from app.llm import LlmError, MeetingAnalysis, Task
 from app.settings import settings
 from app.stt import ProgressCallback, Segment, SttConnectionError, SttError, SttProvider
 from wav_fixtures import silence, tone, write_float_wav
+
+
+def saved_files(notes_dir: Path, kind: str | None = None) -> list[Path]:
+    """NOTES_DIR（または種類ごとのディレクトリ）に保存されたファイルを、名前順に返す。"""
+    root = notes_dir if kind is None else notes_dir / kind
+    if not root.exists():
+        return []
+    return sorted(path for path in root.rglob("*") if path.is_file())
+
+
+def saved_file(notes_dir: Path, kind: str) -> Path:
+    """種類ごとのディレクトリに1つだけ保存されたファイルを返す。"""
+    files = saved_files(notes_dir, kind)
+    assert len(files) == 1, files
+    return files[0]
 
 
 class FakeSttProvider(SttProvider):
@@ -229,33 +243,37 @@ class CliTest(unittest.TestCase):
     def test_record_parser_accepts_meeting_metadata(self) -> None:
         """録音コマンドは会議ノート用のメタデータを受け付ける。"""
         args = build_record_parser().parse_args(
-            ["--title", "定例MTG", "--participant", "田中", "--tag", "project-a", "--keep-transcript"]
+            ["--title", "定例MTG", "--participant", "田中", "--tag", "project-a"]
         )
         self.assertEqual(args.title, "定例MTG")
         self.assertEqual(args.participants, ["田中"])
         self.assertEqual(args.tags, ["project-a"])
-        self.assertTrue(args.keep_transcript)
 
-    def test_run_record_resolves_timestamped_output_below_project_root(self) -> None:
-        """既定の録音出力先をリポジトリ直下の日時付きディレクトリへ解決する。"""
-        recorder = FakeRecorder()
-        # 実行中の録音を消さないよう、削除処理だけ差し替える。
-        self.enterContext(patch("app.cli._discard_recording"))
-        args = argparse.Namespace(title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+    def test_run_record_records_into_audio_month_of_notes_dir(self) -> None:
+        """録音中は NOTES_DIR/audio/YYYY-MM/ の作業用ディレクトリへ書き、data/ は使わない。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            recorder = FakeRecorder()
+            args = argparse.Namespace(title=None, participants=[], tags=[], transcribe_only=False)
 
-        with patch("app.cli.settings", replace(settings, recording_block_seconds=20)):
-            # 録音前の設定検査が実行する人の .env を読まないよう、STT と要約器も差し替える。
-            exit_code = run_record(args, recorder=recorder, stt_provider=FakeSttProvider(), analyzer=FakeAnalyzer())
+            with patch("app.cli.settings", replace(settings, recording_block_seconds=20)):
+                # 録音前の設定検査が実行する人の .env を読まないよう、STT と要約器も差し替える。
+                exit_code = run_record(
+                    args, recorder=recorder, stt_provider=FakeSttProvider(), analyzer=FakeAnalyzer(), notes_dir=notes_dir
+                )
 
-        # チャンクが1つも出ないまま停止した録音は、ノートを作らず破棄する。
-        self.assertEqual(exit_code, EXIT_NO_SPEECH)
-        self.assertIsNotNone(recorder.output_dir)
-        self.assertEqual(recorder.output_dir.parent, Path(__file__).resolve().parents[2] / "data")
-        self.assertRegex(recorder.output_dir.name, r"^recordings_\d{14}$")
-        self.assertEqual(recorder.block_seconds, 20)
+            # 音声が1つも出ないまま停止した録音は、ノートを作らず作業用ディレクトリごと破棄する。
+            self.assertEqual(exit_code, EXIT_NO_SPEECH)
+            self.assertIsNotNone(recorder.output_dir)
+            self.assertEqual(recorder.output_dir.parent.parent, notes_dir / "audio")
+            self.assertRegex(recorder.output_dir.parent.name, r"^\d{4}-\d{2}$")
+            self.assertRegex(recorder.output_dir.name, r"^\.recording-\d{14}$")
+            self.assertEqual(recorder.block_seconds, 20)
+            self.assertEqual(saved_files(notes_dir), [])
+            self.assertFalse((notes_dir / "audio").exists())
 
-    def test_run_pipeline_writes_note_and_debug_transcript(self) -> None:
-        """API層を差し替え、一気通貫でMarkdownとデバッグ用文字起こしを保存できる。"""
+    def test_run_pipeline_writes_note_and_transcript(self) -> None:
+        """API層を差し替え、一気通貫でMarkdownと文字起こしを保存できる。文字起こしは指定が無くても保存する。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             notes_dir = Path(temporary_directory)
             args = argparse.Namespace(
@@ -263,7 +281,7 @@ class CliTest(unittest.TestCase):
                 title="定例MTG",
                 participants=["田中"],
                 tags=["project-a"],
-                keep_transcript=True,
+               
                 transcribe_only=False,
             )
             output_path = run_pipeline(
@@ -276,14 +294,16 @@ class CliTest(unittest.TestCase):
             self.assertEqual(output_path.parent.parent, notes_dir / "summaries")
             self.assertIn("title: \"定例MTG\"", output_path.read_text(encoding="utf-8"))
             # 文字起こしは要約と同じファイルにも同じディレクトリにも置かず、transcripts/ の同じ月へ分ける。
-            transcripts = list((notes_dir / "transcripts").rglob("*.transcript.txt"))
-            self.assertEqual(len(transcripts), 1)
-            self.assertEqual(transcripts[0].parent.name, output_path.parent.name)
+            transcript_path = saved_file(notes_dir, "transcripts")
+            self.assertEqual(transcript_path.parent.name, output_path.parent.name)
+            self.assertEqual(transcript_path.name, output_path.name.removesuffix(".md") + ".transcript.txt")
             self.assertNotIn("確認しました。", output_path.read_text(encoding="utf-8"))
+            # 音声ファイルは元の場所に残し、NOTES_DIR へはコピーしない。
+            self.assertFalse((notes_dir / "audio").exists())
 
     def test_run_record_stops_before_recording_without_stt_key(self) -> None:
         """STTのキーが無い場合は、録音を始める前に止める。"""
-        args = argparse.Namespace(title="設定テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+        args = argparse.Namespace(title="設定テスト", participants=[], tags=[], transcribe_only=False)
 
         with patch("app.cli.settings", replace(settings, openai_api_key=None)):
             with self.assertRaises(SttError) as raised:
@@ -293,7 +313,7 @@ class CliTest(unittest.TestCase):
 
     def test_run_record_stops_before_recording_without_llm_key(self) -> None:
         """要約用のキーが無い場合も、録音を始める前に止める。"""
-        args = argparse.Namespace(title="設定テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+        args = argparse.Namespace(title="設定テスト", participants=[], tags=[], transcribe_only=False)
 
         with patch("app.llm.anthropic.settings", replace(settings, anthropic_api_key=None)):
             with self.assertRaises(LlmError) as raised:
@@ -304,7 +324,7 @@ class CliTest(unittest.TestCase):
     def test_run_pipeline_stops_before_transcribing_without_stt_key(self) -> None:
         """音声ファイルからの生成でも、STTのキーが無ければ録音の経路と同じ案内で止める。"""
         args = argparse.Namespace(
-            audio_path=Path("sample.m4a"), title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False
+            audio_path=Path("sample.m4a"), title=None, participants=[], tags=[], transcribe_only=False
         )
 
         with patch("app.cli.settings", replace(settings, openai_api_key=None)):
@@ -317,7 +337,7 @@ class CliTest(unittest.TestCase):
         """要約用のキーが無い場合は、料金のかかる文字起こしを始める前に止める。"""
         provider = RecordingSttProvider()
         args = argparse.Namespace(
-            audio_path=Path("sample.m4a"), title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False
+            audio_path=Path("sample.m4a"), title=None, participants=[], tags=[], transcribe_only=False
         )
 
         with patch("app.llm.anthropic.settings", replace(settings, anthropic_api_key=None)):
@@ -330,7 +350,7 @@ class CliTest(unittest.TestCase):
     def test_run_note_stops_without_llm_key(self) -> None:
         """保存済みの文字起こしからの生成でも、要約用のキーが無ければ同じ案内で止める。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
-            transcript_path = Path(temporary_directory) / TRANSCRIPT_FILENAME
+            transcript_path = Path(temporary_directory) / "2026-12-01-x.transcript.txt"
             transcript_path.write_text("[A] 0.00s–1.00s: 設定テストです\n", encoding="utf-8")
             args = build_note_parser().parse_args([str(transcript_path)])
 
@@ -347,7 +367,7 @@ class CliTest(unittest.TestCase):
             write_float_wav(path, silence())
             provider = RecordingSttProvider()
             args = argparse.Namespace(
-                audio_path=path, title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False
+                audio_path=path, title=None, participants=[], tags=[], transcribe_only=False
             )
 
             with self.assertRaises(NoSpeechError):
@@ -440,104 +460,178 @@ class CliTest(unittest.TestCase):
         """録音停止後、会議全体の音声を1回だけ文字起こししてノートを生成する。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
-            recording_dir = temporary_path / "recording"
             notes_dir = temporary_path / "notes"
             provider = RecordingSttProvider()
             analyzer = FakeAnalyzer()
-            args = argparse.Namespace(title="一括文字起こし", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+            args = argparse.Namespace(title="一括文字起こし", participants=[], tags=[], transcribe_only=False)
 
-            with patch("app.cli._resolve_recording_output_dir", return_value=recording_dir):
-                exit_code = run_record(
-                    args,
-                    recorder=FakeMeetingRecorder(),
-                    stt_provider=provider,
-                    analyzer=analyzer,
-                    notes_dir=notes_dir,
-                )
+            exit_code = run_record(
+                args,
+                recorder=FakeMeetingRecorder(),
+                stt_provider=provider,
+                analyzer=analyzer,
+                notes_dir=notes_dir,
+            )
 
             self.assertEqual(exit_code, 0)
-            self.assertEqual([path.name for path in provider.paths], [RECORDING_FILENAME])
-            self.assertEqual(analyzer.transcripts, ["[A] 0.00s–1.00s: recording"])
-            note = next(notes_dir.rglob("*.md")).read_text(encoding="utf-8")
+            audio_path = saved_file(notes_dir, "audio")
+            self.assertEqual(provider.paths, [audio_path])
+            self.assertEqual(analyzer.transcripts, [f"[A] 0.00s–1.00s: {audio_path.stem}"])
+            note = saved_file(notes_dir, "summaries").read_text(encoding="utf-8")
             self.assertNotIn("## 文字起こし", note)
 
-    def test_run_record_keeps_transcript_before_summarizing(self) -> None:
-        """要約が失敗しても作り直せるよう、文字起こしを録音ディレクトリへ残す。"""
+    def test_run_record_saves_summary_transcript_and_audio_under_notes(self) -> None:
+        """要約・文字起こし・録音を、NOTES_DIR の種類ごと・月ごとのディレクトリへ同じ名前で保存する。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
-            temporary_path = Path(temporary_directory)
-            recording_dir = temporary_path / "recording"
-            args = argparse.Namespace(title="保存テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+            notes_dir = Path(temporary_directory) / "notes"
+            args = argparse.Namespace(
+                title="定例", participants=[], tags=[], transcribe_only=False, date=date(2026, 10, 7)
+            )
 
-            with patch("app.cli._resolve_recording_output_dir", return_value=recording_dir):
+            exit_code = run_record(
+                args,
+                recorder=FakeMeetingRecorder(),
+                stt_provider=RecordingSttProvider(),
+                analyzer=FakeAnalyzer(),
+                notes_dir=notes_dir,
+            )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(
+                saved_files(notes_dir),
+                [
+                    notes_dir / "audio" / "2026-10" / "2026-10-07-定例.wav",
+                    notes_dir / "summaries" / "2026-10" / "2026-10-07-定例.md",
+                    notes_dir / "transcripts" / "2026-10" / "2026-10-07-定例.transcript.txt",
+                ],
+            )
+
+    def test_run_record_renames_all_files_to_inferred_title(self) -> None:
+        """会議名を内容から推定したときは、文字起こしと録音も要約と同じ名前へ移す。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            statuses: list[str] = []
+            args = argparse.Namespace(
+                title=None, participants=[], tags=[], transcribe_only=False, date=date(2026, 10, 7)
+            )
+
+            exit_code = run_record(
+                args,
+                recorder=FakeMeetingRecorder(),
+                stt_provider=FakeSttProvider(),
+                analyzer=FixedAnalyzer(title="採用面談", participants=[]),
+                notes_dir=notes_dir,
+                on_status=statuses.append,
+            )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(
+                [path.name for path in saved_files(notes_dir)],
+                ["2026-10-07-採用面談.wav", "2026-10-07-採用面談.md", "2026-10-07-採用面談.transcript.txt"],
+            )
+            self.assertTrue(any("会議名に合わせて移しました" in status for status in statuses))
+
+    def test_run_record_adds_serial_when_same_name_exists(self) -> None:
+        """同じ日に同じ会議名で録ったときは、3つとも同じ連番を付けて前の会議を上書きしない。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            args = argparse.Namespace(
+                title="定例", participants=[], tags=[], transcribe_only=False, date=date(2026, 10, 7)
+            )
+
+            for _ in range(2):
                 run_record(
                     args,
                     recorder=FakeMeetingRecorder(),
                     stt_provider=RecordingSttProvider(),
                     analyzer=FakeAnalyzer(),
-                    notes_dir=temporary_path / "notes",
+                    notes_dir=notes_dir,
                 )
 
-            transcript = (recording_dir / TRANSCRIPT_FILENAME).read_text(encoding="utf-8")
-            self.assertEqual(transcript.splitlines(), ["[A] 0.00s–1.00s: recording"])
+            for kind, extension in (("audio", ".wav"), ("summaries", ".md"), ("transcripts", ".transcript.txt")):
+                self.assertEqual(
+                    [path.name for path in saved_files(notes_dir, kind)],
+                    [f"2026-10-07-定例-2{extension}", f"2026-10-07-定例{extension}"],
+                )
+
+    def test_run_record_keeps_transcript_before_summarizing(self) -> None:
+        """要約が失敗しても作り直せるよう、文字起こしを要約より先に NOTES_DIR/transcripts/ へ保存する。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            args = argparse.Namespace(title="保存テスト", participants=[], tags=[], transcribe_only=False)
+
+            class FailingAnalyzer:
+                def analyze(self, transcript: str) -> MeetingAnalysis:
+                    raise LlmError("要約に失敗しました")
+
+            with self.assertRaises(LlmError):
+                run_record(
+                    args,
+                    recorder=FakeMeetingRecorder(),
+                    stt_provider=FakeSttProvider(),
+                    analyzer=FailingAnalyzer(),
+                    notes_dir=notes_dir,
+                )
+
+            self.assertEqual(saved_files(notes_dir, "summaries"), [])
+            self.assertTrue(saved_file(notes_dir, "audio").is_file())
+            transcript = saved_file(notes_dir, "transcripts").read_text(encoding="utf-8")
+            self.assertIn("確認しました。", transcript)
 
     def test_run_record_offsets_timestamps_of_later_parts(self) -> None:
         """分割して文字起こしした場合も、時刻は録音全体の位置に揃える。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
-            recording_dir = temporary_path / "recording"
-            args = argparse.Namespace(title="分割テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+            notes_dir = temporary_path / "notes"
+            args = argparse.Namespace(title="分割テスト", participants=[], tags=[], transcribe_only=False)
 
             def split(path: Path, **_keywords: object) -> list[AudioPart]:
                 return [AudioPart(path=path, start_seconds=0.0), AudioPart(path=path, start_seconds=600.0)]
 
-            with (
-                patch("app.cli._resolve_recording_output_dir", return_value=recording_dir),
-                patch("app.cli.split_for_transcription", side_effect=split),
-            ):
+            with patch("app.cli.split_for_transcription", side_effect=split):
                 run_record(
                     args,
                     recorder=FakeMeetingRecorder(),
                     stt_provider=RecordingSttProvider(),
                     analyzer=FakeAnalyzer(),
-                    notes_dir=temporary_path / "notes",
+                    notes_dir=notes_dir,
                 )
 
-            transcript = (recording_dir / TRANSCRIPT_FILENAME).read_text(encoding="utf-8")
+            stem = saved_file(notes_dir, "audio").stem
+            transcript = saved_file(notes_dir, "transcripts").read_text(encoding="utf-8")
             self.assertEqual(
                 transcript.splitlines(),
-                ["[A] 0.00s–1.00s: recording", "[A] 600.00s–601.00s: recording"],
+                [f"[A] 0.00s–1.00s: {stem}", f"[A] 600.00s–601.00s: {stem}"],
             )
 
     def test_run_record_keeps_transcript_of_finished_parts_on_failure(self) -> None:
         """分割の途中で失敗しても、成功した断片の文字起こしは残して案内する。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
-            recording_dir = temporary_path / "recording"
+            notes_dir = temporary_path / "notes"
             statuses: list[str] = []
-            args = argparse.Namespace(title="途中失敗テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+            args = argparse.Namespace(title="途中失敗テスト", participants=[], tags=[], transcribe_only=False)
 
             def split(path: Path, **_keywords: object) -> list[AudioPart]:
                 return [AudioPart(path=path, start_seconds=0.0), AudioPart(path=path, start_seconds=600.0)]
 
-            with (
-                patch("app.cli._resolve_recording_output_dir", return_value=recording_dir),
-                patch("app.cli.split_for_transcription", side_effect=split),
-            ):
+            with patch("app.cli.split_for_transcription", side_effect=split):
                 exit_code = run_record(
                     args,
                     recorder=FakeMeetingRecorder(),
                     stt_provider=SecondPartFailingSttProvider(),
                     analyzer=FakeAnalyzer(),
-                    notes_dir=temporary_path / "notes",
+                    notes_dir=notes_dir,
                     on_status=statuses.append,
                 )
 
             self.assertEqual(exit_code, EXIT_FAILED)
-            transcript_path = recording_dir / TRANSCRIPT_FILENAME
+            transcript_path = saved_file(notes_dir, "transcripts")
+            audio_path = saved_file(notes_dir, "audio")
             self.assertEqual(transcript_path.read_text(encoding="utf-8").splitlines(), ["[A] 0.00s–1.00s: 前半"])
             self.assertIn("クレジット残高が不足しています", statuses[-1])
             self.assertIn(f"python -m app note {transcript_path}", statuses[-1])
-            self.assertTrue((recording_dir / RECORDING_FILENAME).is_file())
+            self.assertIn(f"python -m app.cli {audio_path}", statuses[-1])
 
     def test_run_record_writes_note_when_recording_is_interrupted(self) -> None:
         """録音が途中で切れても、取得できた音声から会議ノートを作る。"""
@@ -545,26 +639,25 @@ class CliTest(unittest.TestCase):
             temporary_path = Path(temporary_directory)
             notes_dir = temporary_path / "notes"
             statuses: list[str] = []
-            args = argparse.Namespace(title="中断テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+            args = argparse.Namespace(title="中断テスト", participants=[], tags=[], transcribe_only=False)
 
-            with patch("app.cli._resolve_recording_output_dir", return_value=temporary_path / "recording"):
-                exit_code = run_record(
-                    args,
-                    recorder=InterruptedRecorder(),
-                    stt_provider=RecordingSttProvider(),
-                    analyzer=FakeAnalyzer(),
-                    notes_dir=notes_dir,
-                    on_status=statuses.append,
-                )
+            exit_code = run_record(
+                args,
+                recorder=InterruptedRecorder(),
+                stt_provider=RecordingSttProvider(),
+                analyzer=FakeAnalyzer(),
+                notes_dir=notes_dir,
+                on_status=statuses.append,
+            )
 
             self.assertEqual(exit_code, 0)
-            self.assertTrue(next(notes_dir.rglob("*.md")).is_file())
+            self.assertTrue(saved_file(notes_dir, "summaries").is_file())
             # 理由は録音ヘルパーが表示済みなので、画面には続きだけを出す。
             self.assertIn("録音は途中で終了しましたが、取得できた0分00秒ぶんから会議ノートを作成します。", statuses)
 
     def test_run_record_reports_recorder_failure_reason(self) -> None:
         """録音ヘルパーが失敗した場合は、終了コードではなく理由を伝える。"""
-        exit_code, statuses, _, _ = self._run_record(FailingRecorder(), FakeSttProvider())
+        exit_code, statuses, _ = self._run_record(FailingRecorder(), FakeSttProvider())
 
         self.assertEqual(exit_code, EXIT_FAILED)
         self.assertEqual(statuses[-1], "録音に失敗しました: 録音を開始できませんでした: 画面収録の許可がありません")
@@ -572,54 +665,54 @@ class CliTest(unittest.TestCase):
     def test_run_record_discards_silent_recording(self) -> None:
         """発話が無い録音はSTTへ送らず、録音データごと破棄する。"""
         provider = RecordingSttProvider()
-        exit_code, statuses, notes_dir, recording_dir = self._run_record(SilentRecorder(), provider)
+        exit_code, statuses, notes_dir = self._run_record(SilentRecorder(), provider)
 
         self.assertEqual(exit_code, EXIT_NO_SPEECH)
         self.assertEqual(provider.paths, [])
         self.assertEqual(statuses[-1], "発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
-        self.assertFalse(notes_dir.exists())
-        self.assertFalse(recording_dir.exists())
+        self.assertEqual(saved_files(notes_dir), [])
+        self.assertEqual(list(notes_dir.iterdir()) if notes_dir.exists() else [], [])
 
     def test_run_record_discards_recording_without_speech(self) -> None:
         """文字起こし結果が空の場合も、会議ノートを作らず録音データを破棄する。"""
-        exit_code, statuses, notes_dir, recording_dir = self._run_record(FakeMeetingRecorder(), SilentSttProvider())
+        exit_code, statuses, notes_dir = self._run_record(FakeMeetingRecorder(), SilentSttProvider())
 
         self.assertEqual(exit_code, EXIT_NO_SPEECH)
         self.assertEqual(statuses[-1], "発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
-        self.assertFalse(notes_dir.exists())
-        self.assertFalse(recording_dir.exists())
+        self.assertEqual(saved_files(notes_dir), [])
+        self.assertEqual(list(notes_dir.iterdir()) if notes_dir.exists() else [], [])
 
     @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
     def test_resends_after_connection_is_lost(self) -> None:
         """スリープなどで通信が切れても、送り直して文字起こしを完了させる。"""
         provider = DisconnectingSttProvider(failures=2)
 
-        exit_code, statuses, notes_dir, recording_dir = self._run_record(FakeMeetingRecorder(), provider)
+        exit_code, statuses, notes_dir = self._run_record(FakeMeetingRecorder(), provider)
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(provider.calls, 3)
         self.assertTrue(any("後に送り直します" in status for status in statuses))
-        self.assertTrue(any(notes_dir.rglob("*.md")))
-        self.assertIn("再開後の発言", (recording_dir / TRANSCRIPT_FILENAME).read_text(encoding="utf-8"))
+        self.assertTrue(saved_file(notes_dir, "summaries").is_file())
+        self.assertIn("再開後の発言", saved_file(notes_dir, "transcripts").read_text(encoding="utf-8"))
 
     @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
     def test_gives_up_when_connection_does_not_come_back(self) -> None:
         """送り直しても通信が戻らなければ、録音を残して失敗にする。"""
         provider = DisconnectingSttProvider(failures=10)
 
-        exit_code, statuses, _notes_dir, recording_dir = self._run_record(FakeMeetingRecorder(), provider)
+        exit_code, statuses, notes_dir = self._run_record(FakeMeetingRecorder(), provider)
 
         self.assertEqual(exit_code, EXIT_FAILED)
         self.assertEqual(provider.calls, 3)
         self.assertIn("2回送り直しましたが", statuses[-1])
-        self.assertTrue((recording_dir / RECORDING_FILENAME).is_file())
+        self.assertTrue(saved_file(notes_dir, "audio").is_file())
 
     @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
     def test_does_not_resend_failures_that_waiting_cannot_fix(self) -> None:
         """残高不足などは待っても直らないため、送り直さずにすぐ止める。"""
         provider = DisconnectingSttProvider(failures=10, error=SttError("クレジット残高が不足しています"))
 
-        exit_code, _statuses, _notes_dir, _recording_dir = self._run_record(FakeMeetingRecorder(), provider)
+        exit_code, _statuses, _notes_dir = self._run_record(FakeMeetingRecorder(), provider)
 
         self.assertEqual(exit_code, EXIT_FAILED)
         self.assertEqual(provider.calls, 1)
@@ -658,41 +751,39 @@ class CliTest(unittest.TestCase):
 
     def test_run_record_keeps_recording_when_transcription_fails(self) -> None:
         """文字起こしに失敗したときは、再試行できるよう録音データを残す。"""
-        exit_code, statuses, notes_dir, recording_dir = self._run_record(FakeMeetingRecorder(), FailingSttProvider())
+        exit_code, statuses, notes_dir = self._run_record(FakeMeetingRecorder(), FailingSttProvider())
 
         self.assertEqual(exit_code, EXIT_FAILED)
         self.assertIn("文字起こしに失敗しました", statuses[-1])
-        self.assertIn(RECORDING_FILENAME, statuses[-1])
-        self.assertFalse(notes_dir.exists())
-        self.assertTrue((recording_dir / RECORDING_FILENAME).is_file())
+        audio_path = saved_file(notes_dir, "audio")
+        self.assertIn(str(audio_path), statuses[-1])
+        self.assertEqual(saved_files(notes_dir, "summaries"), [])
+        self.assertEqual(saved_files(notes_dir), [audio_path])
 
-    def _run_record(self, recorder: AudioRecorder, provider: SttProvider) -> tuple[int, list[str], Path, Path]:
-        """録音ディレクトリとノート出力先を一時領域に向けて録音処理を実行する。"""
+    def _run_record(self, recorder: AudioRecorder, provider: SttProvider) -> tuple[int, list[str], Path]:
+        """ノートの保存先を一時領域に向けて録音処理を実行する。"""
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
-        temporary_path = Path(temporary_directory.name)
-        recording_dir = temporary_path / "recording"
-        notes_dir = temporary_path / "notes"
+        notes_dir = Path(temporary_directory.name) / "notes"
         statuses: list[str] = []
-        args = argparse.Namespace(title="テスト", participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+        args = argparse.Namespace(title="テスト", participants=[], tags=[], transcribe_only=False)
 
-        with patch("app.cli._resolve_recording_output_dir", return_value=recording_dir):
-            exit_code = run_record(
-                args,
-                recorder=recorder,
-                stt_provider=provider,
-                analyzer=FakeAnalyzer(),
-                notes_dir=notes_dir,
-                on_status=statuses.append,
-            )
+        exit_code = run_record(
+            args,
+            recorder=recorder,
+            stt_provider=provider,
+            analyzer=FakeAnalyzer(),
+            notes_dir=notes_dir,
+            on_status=statuses.append,
+        )
 
-        return exit_code, statuses, notes_dir, recording_dir
+        return exit_code, statuses, notes_dir
 
     def test_run_note_rebuilds_note_from_saved_transcript(self) -> None:
         """保存済みの文字起こしから会議ノートを作り直せる。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
-            transcript_path = temporary_path / TRANSCRIPT_FILENAME
+            transcript_path = temporary_path / "transcript.txt"
             transcript_path.write_text("[A] 0.00s–1.00s: 復旧テストです\n", encoding="utf-8")
             args = build_note_parser().parse_args([str(transcript_path), "--title", "復旧した会議"])
 
@@ -702,23 +793,66 @@ class CliTest(unittest.TestCase):
             self.assertIn("復旧した会議", note_path.read_text(encoding="utf-8"))
             self.assertEqual(analyzer.transcripts, ["[A] 0.00s–1.00s: 復旧テストです"])
 
-    def test_run_note_saves_under_the_meeting_date_not_today(self) -> None:
-        """数日前の録音の文字起こしを今日要約しても、録音した日の月・日付で保存する。"""
+    def test_run_note_saves_summary_next_to_saved_transcript(self) -> None:
+        """NOTES_DIR の文字起こしから作ると、要約を同じ月・同じ名前で保存する。今日の日付は使わない。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
-            temporary_path = Path(temporary_directory)
-            recording_dir = temporary_path / "data" / "recordings_20260912103000"
-            recording_dir.mkdir(parents=True)
-            transcript_path = recording_dir / TRANSCRIPT_FILENAME
+            notes_dir = Path(temporary_directory) / "notes"
+            transcript_path = notes_dir / "transcripts" / "2026-09" / "2026-09-12-9月の定例.transcript.txt"
+            transcript_path.parent.mkdir(parents=True)
             transcript_path.write_text("[A] 0.00s–1.00s: 9月の会議\n", encoding="utf-8")
             args = build_note_parser().parse_args([str(transcript_path), "--title", "9月の定例"])
 
-            note_path = run_note(args, analyzer=FakeAnalyzer(), notes_dir=temporary_path / "notes")
+            note_path = run_note(args, analyzer=FakeAnalyzer(), notes_dir=notes_dir)
 
-            self.assertEqual(note_path, temporary_path / "notes" / "summaries" / "2026-09" / "2026-09-12-9月の定例.md")
+            self.assertEqual(note_path, notes_dir / "summaries" / "2026-09" / "2026-09-12-9月の定例.md")
             self.assertIn("date: 2026-09-12", note_path.read_text(encoding="utf-8"))
+            self.assertTrue(transcript_path.is_file())
 
-    def test_run_note_reads_date_from_transcript_saved_with_transcribe_only(self) -> None:
-        """``--transcribe-only`` で保存した文字起こしは、ファイル名の日付を会議の日付にする。"""
+    def test_run_note_renames_transcript_and_audio_to_inferred_title(self) -> None:
+        """文字起こしで止めた会議に、あとから会議名が決まったら、文字起こしと録音も同じ名前へ移す。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            stem = "2026-09-12-meeting-20260912-103000"
+            transcript_path = notes_dir / "transcripts" / "2026-09" / f"{stem}.transcript.txt"
+            audio_path = notes_dir / "audio" / "2026-09" / f"{stem}.wav"
+            transcript_path.parent.mkdir(parents=True)
+            audio_path.parent.mkdir(parents=True)
+            transcript_path.write_text("[A] 0.00s–1.00s: 予算の話\n", encoding="utf-8")
+            audio_path.write_bytes(b"RIFF")
+            args = argparse.Namespace(
+                transcript_path=transcript_path, title=None, participants=[], tags=[], date=None
+            )
+
+            note_path = run_note(args, analyzer=FixedAnalyzer(title="予算会議", participants=[]), notes_dir=notes_dir)
+
+            self.assertEqual(
+                saved_files(notes_dir),
+                [
+                    notes_dir / "audio" / "2026-09" / "2026-09-12-予算会議.wav",
+                    notes_dir / "summaries" / "2026-09" / "2026-09-12-予算会議.md",
+                    notes_dir / "transcripts" / "2026-09" / "2026-09-12-予算会議.transcript.txt",
+                ],
+            )
+            self.assertEqual(note_path, notes_dir / "summaries" / "2026-09" / "2026-09-12-予算会議.md")
+
+    def test_run_note_does_not_overwrite_previous_note(self) -> None:
+        """同じ文字起こしから作り直しても、前の会議ノートは上書きせず連番を付ける。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            transcript_path = notes_dir / "transcripts" / "2026-09" / "2026-09-12-定例.transcript.txt"
+            transcript_path.parent.mkdir(parents=True)
+            transcript_path.write_text("[A] 0.00s–1.00s: 発言\n", encoding="utf-8")
+            args = build_note_parser().parse_args([str(transcript_path), "--title", "定例"])
+
+            first = run_note(args, analyzer=FakeAnalyzer(), notes_dir=notes_dir)
+            second = run_note(args, analyzer=FakeAnalyzer(), notes_dir=notes_dir)
+
+            self.assertEqual(first.name, "2026-09-12-定例.md")
+            self.assertEqual(second.name, "2026-09-12-定例-2.md")
+            self.assertTrue(transcript_path.is_file())
+
+    def test_run_note_reads_date_from_transcript_file_name(self) -> None:
+        """NOTES_DIR の外にある文字起こしでも、日付で始まるファイル名なら、その日付を会議の日付にする。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
             transcript_path = temporary_path / "2026-11-28-週次.transcript.txt"
@@ -732,7 +866,9 @@ class CliTest(unittest.TestCase):
 
     def test_date_option_overrides_detected_date(self) -> None:
         """``--date`` を指定すれば、録音から判断した日付より優先する。"""
-        args = build_note_parser().parse_args(["data/recordings_20260912103000/transcript.txt", "--date", "2026-09-11"])
+        args = build_note_parser().parse_args(
+            ["notes/transcripts/2026-09/2026-09-12-定例.transcript.txt", "--date", "2026-09-11"]
+        )
 
         meeting_time = resolve_meeting_time(args, args.transcript_path)
 
@@ -744,14 +880,13 @@ class CliTest(unittest.TestCase):
         with patch("sys.stderr"), self.assertRaises(SystemExit):
             build_note_parser().parse_args(["transcript.txt", "--date", "9月12日"])
 
-    def test_meeting_time_uses_recording_start_and_its_time_for_default_title(self) -> None:
-        """録音ディレクトリ名から、録音を始めた日時を読み取る。"""
-        args = argparse.Namespace(title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+    def test_meeting_time_reads_date_from_saved_audio_name(self) -> None:
+        """NOTES_DIR/audio に保存した録音は、ファイル名の日付を会議の日付にする。"""
+        args = argparse.Namespace(title=None, participants=[], tags=[], transcribe_only=False)
 
-        meeting_time = resolve_meeting_time(args, Path("data/recordings_20260930235900/recording.wav"))
+        meeting_time = resolve_meeting_time(args, Path("notes/audio/2026-09/2026-09-30-定例.wav"))
 
         self.assertEqual(meeting_time.date, date(2026, 9, 30))
-        self.assertEqual(meeting_time.started_at, datetime(2026, 9, 30, 23, 59, 0))
         self.assertTrue(meeting_time.certain)
 
     def test_meeting_time_falls_back_to_file_modified_time(self) -> None:
@@ -761,7 +896,7 @@ class CliTest(unittest.TestCase):
             path.write_bytes(b"")
             modified_at = datetime(2026, 10, 5, 15, 0, 0).timestamp()
             os.utime(path, (modified_at, modified_at))
-            args = argparse.Namespace(title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+            args = argparse.Namespace(title=None, participants=[], tags=[], transcribe_only=False)
 
             meeting_time = resolve_meeting_time(args, path)
 
@@ -826,7 +961,7 @@ class CliTest(unittest.TestCase):
             transcript_path = temporary_path / "2026-12-01-x.transcript.txt"
             transcript_path.write_text("[A] 0.00s–1.00s: 田中です\n", encoding="utf-8")
             args = argparse.Namespace(
-                transcript_path=transcript_path, title=None, participants=[], tags=[], keep_transcript=False, date=None
+                transcript_path=transcript_path, title=None, participants=[], tags=[], date=None
             )
             analyzer = FixedAnalyzer(title="新機能の仕様確認", participants=["田中", "佐藤"])
 
@@ -843,7 +978,7 @@ class CliTest(unittest.TestCase):
             transcript_path = temporary_path / "2026-12-01-x.transcript.txt"
             transcript_path.write_text("[A] 0.00s–1.00s: 田中です\n", encoding="utf-8")
             args = argparse.Namespace(
-                transcript_path=transcript_path, title="定例MTG", participants=["鈴木"], tags=[], keep_transcript=False, date=None
+                transcript_path=transcript_path, title="定例MTG", participants=["鈴木"], tags=[], date=None
             )
             analyzer = FixedAnalyzer(title="新機能の仕様確認", participants=["田中"])
 
@@ -856,16 +991,34 @@ class CliTest(unittest.TestCase):
         """推定もできなければ、これまでどおり日時から会議名を作る。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
-            transcript_path = temporary_path / "data" / "recordings_20261201093000" / TRANSCRIPT_FILENAME
-            transcript_path.parent.mkdir(parents=True)
+            transcript_path = temporary_path / "2026-12-01-x.transcript.txt"
             transcript_path.write_text("[A] 0.00s–1.00s: 発言\n", encoding="utf-8")
             args = argparse.Namespace(
-                transcript_path=transcript_path, title=None, participants=[], tags=[], keep_transcript=False, date=None
+                transcript_path=transcript_path, title=None, participants=[], tags=[], date=None
             )
 
             note_path = run_note(args, analyzer=FixedAnalyzer(title=None, participants=[]), notes_dir=temporary_path / "notes")
 
-            self.assertEqual(note_path.name, "2026-12-01-meeting-20261201-093000.md")
+            self.assertEqual(note_path.name, "2026-12-01-meeting-20261201.md")
+
+    def test_record_falls_back_to_start_time_title_when_nothing_is_inferred(self) -> None:
+        """録音から作るときは、推定できなければ録音を始めた日時から会議名を作る。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            args = argparse.Namespace(title=None, participants=[], tags=[], transcribe_only=False)
+
+            run_record(
+                args,
+                recorder=FakeMeetingRecorder(),
+                stt_provider=FakeSttProvider(),
+                analyzer=FixedAnalyzer(title=None, participants=[]),
+                notes_dir=notes_dir,
+            )
+
+            names = [path.name for path in saved_files(notes_dir)]
+            self.assertEqual(len(names), 3)
+            self.assertRegex(names[0], r"^\d{4}-\d{2}-\d{2}-meeting-\d{8}-\d{6}\.wav$")
+            self.assertEqual({name.split(".")[0] for name in names}, {names[0].split(".")[0]})
 
     def test_record_parser_accepts_transcribe_only(self) -> None:
         """録音コマンドで、文字起こしで止める指定を受け付ける。"""
@@ -879,40 +1032,37 @@ class CliTest(unittest.TestCase):
             notes_dir = temporary_path / "notes"
             statuses: list[str] = []
             args = argparse.Namespace(
-                title="要約なし", participants=[], tags=[], keep_transcript=False, transcribe_only=True
+                title="要約なし", participants=[], tags=[], transcribe_only=True
             )
 
-            with patch("app.cli._resolve_recording_output_dir", return_value=temporary_path / "recording"):
-                exit_code = run_record(
-                    args,
-                    recorder=FakeMeetingRecorder(),
-                    stt_provider=RecordingSttProvider(),
-                    analyzer=NeverCalledAnalyzer(),
-                    notes_dir=notes_dir,
-                    on_status=statuses.append,
-                )
+            exit_code = run_record(
+                args,
+                recorder=FakeMeetingRecorder(),
+                stt_provider=RecordingSttProvider(),
+                analyzer=NeverCalledAnalyzer(),
+                notes_dir=notes_dir,
+                on_status=statuses.append,
+            )
 
             self.assertEqual(exit_code, 0)
-            saved = sorted(path for path in notes_dir.rglob("*") if path.is_file())
-            self.assertEqual(len(saved), 1)
-            self.assertEqual(saved[0].parent.parent, notes_dir / "transcripts")
-            self.assertTrue(saved[0].name.endswith("-要約なし.transcript.txt"))
-            self.assertEqual(saved[0].read_text(encoding="utf-8"), "[A] 0.00s–1.00s: recording\n")
-            self.assertIn("python -m app note", statuses[-1])
-            self.assertIn('--title "要約なし"', statuses[-1])
+            self.assertEqual(saved_files(notes_dir, "summaries"), [])
+            self.assertFalse((notes_dir / "summaries").exists())
+            audio_path = saved_file(notes_dir, "audio")
+            transcript_path = saved_file(notes_dir, "transcripts")
+            self.assertTrue(audio_path.name.endswith("-要約なし.wav"))
+            self.assertTrue(transcript_path.name.endswith("-要約なし.transcript.txt"))
+            self.assertEqual(transcript_path.read_text(encoding="utf-8"), f"[A] 0.00s–1.00s: {audio_path.stem}\n")
+            self.assertIn(f"python -m app note {transcript_path}", statuses[-1])
 
     def test_run_record_does_not_require_llm_settings_when_transcribe_only(self) -> None:
         """文字起こしで止めるなら、要約用のキーが無くても録音を始められる。"""
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_path = Path(temporary_directory)
             args = argparse.Namespace(
-                title="設定なし", participants=[], tags=[], keep_transcript=False, transcribe_only=True
+                title="設定なし", participants=[], tags=[], transcribe_only=True
             )
 
-            with (
-                patch("app.llm.anthropic.settings", replace(settings, anthropic_api_key=None)),
-                patch("app.cli._resolve_recording_output_dir", return_value=temporary_path / "recording"),
-            ):
+            with patch("app.llm.anthropic.settings", replace(settings, anthropic_api_key=None)):
                 exit_code = run_record(
                     args,
                     recorder=FakeMeetingRecorder(),
@@ -931,7 +1081,7 @@ class CliTest(unittest.TestCase):
                 title="定例MTG",
                 participants=[],
                 tags=[],
-                keep_transcript=False,
+               
                 transcribe_only=True,
             )
 

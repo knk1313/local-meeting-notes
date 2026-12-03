@@ -38,11 +38,7 @@ recordings/
 backend/app/audio/__pycache__/
 backend/app/audio/**/*.pyc
 
-# --- 録音データ（音声チャンク・文字起こしの中間ファイル） ---
-data/*
-!data/.gitkeep
-
-# --- 生成された会議ノート ---
+# --- 生成された会議ノート・文字起こし・録音 ---
 notes/*
 !notes/.gitkeep
 

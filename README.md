@@ -4,7 +4,7 @@ Mac で行う会議（Zoom / Meet / Teams 等）のシステム音声とマイ�
 STT と LLM は従量課金の API（OpenAI / Claude）を使い、月額固定費のかかる文字起こし SaaS を置き換える。
 
 ```
-録音 (recording.wav) → 圧縮・分割 → 文字起こし (OpenAI) → 要約・タスク抽出 (Claude) → notes/summaries/YYYY-MM/*.md
+録音 (notes/audio/YYYY-MM/*.wav) → 圧縮・分割 → 文字起こし (OpenAI, notes/transcripts/YYYY-MM/*.transcript.txt) → 要約・タスク抽出 (Claude, notes/summaries/YYYY-MM/*.md)
 ```
 
 ## 準備
@@ -30,17 +30,16 @@ cp ../.env.example ../.env
 python -m app record --title "定例MTG" --participant "田中" --tag project-a
 ```
 
-`Ctrl+C` で停止すると文字起こしと要約を行い、`notes/summaries/YYYY-MM/`（`notes/` は `.env` の `NOTES_DIR`）へ Markdown を保存する。保存先の決まり方は「[保存先](#保存先)」を参照。
-録音データは `data/recordings_YYYYMMDDHHMMSS/` に残る（git 管理外）。やり直しに使うため自動では削除しないので、不要になったら手で消す。
+`Ctrl+C` で停止すると文字起こしと要約を行う。録音・文字起こし・会議ノートは、すべて `notes/`（`.env` の `NOTES_DIR`）の中に同じ名前で保存する。保存先の決まり方は「[保存先](#保存先)」を参照。
+録音と文字起こしはやり直しに使うため自動では削除しないので、不要になったら手で消す。
 
 | オプション | 内容 |
 |---|---|
 | `--title` | 会議名。未指定なら実行時に尋ねる（下記） |
 | `--participant` | 参加者。複数指定可。未指定なら実行時に尋ねる（下記） |
 | `--tag` | タグ。複数指定可 |
-| `--keep-transcript` | 文字起こしだけの `.transcript.txt` も `notes/transcripts/YYYY-MM/` に保存する（会議ノートには文字起こしを載せない） |
 | `--date` | 会議の日付（`YYYY-MM-DD`）。未指定なら録音の日時から判断する |
-| `--transcribe-only` | 文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは `notes/transcripts/YYYY-MM/` に `.transcript.txt` として保存され、あとから `python -m app note` で会議ノートにできる |
+| `--transcribe-only` | 文字起こしで止め、要約（Claude API）を呼ばない。録音と文字起こしはいつもどおり保存され、あとから `python -m app note` で会議ノートにできる |
 
 #### 会議名と参加者
 
@@ -56,61 +55,63 @@ python -m app record --title "定例MTG" --participant "田中" --tag project-a
 - 会議名: 何の会議か分かる短い名前を付ける。推定できなければ `meeting-YYYYMMDD-HHMMSS` の形にする
 - 参加者: 名乗る・呼びかけられるなど、発言の中に名前が出てきた人だけを入れる。分からなければ空のまま
 
-推定した値は画面に表示し、確認を求めずにそのまま使う。違っていたらノートを直接直す。指定した値は推定より優先する。端末から実行していない場合（標準入力が TTY でない場合）は尋ねずに推定へ進む。`--transcribe-only` は要約をしないので推定もせず、会議名を飛ばすと日時の名前になる。
+推定した値は画面に表示し、確認を求めずにそのまま使う。違っていたらノートを直接直す。指定した値は推定より優先する。端末から実行していない場合（標準入力が TTY でない場合）は尋ねずに推定へ進む。`--transcribe-only` は要約をしないので推定もせず、会議名を飛ばすといったん日時の名前で保存する。あとで `python -m app note` で要約すると、推定した会議名へ録音と文字起こしの名前もそろえる。
 
 ### 音声ファイルから作る
 
 ```sh
-python -m app.cli ../data/meeting.m4a --title "定例MTG"
+python -m app.cli ~/Downloads/meeting.m4a --title "定例MTG"
 ```
 
-`--transcribe-only` は、こちらでも使える。
+文字起こしと会議ノートは録音のときと同じく `notes/` に保存する。渡した音声ファイルは元の場所に残し、`notes/audio/` へはコピーしない。`--transcribe-only` は、こちらでも使える。
 
 ### 途中で失敗したときに作り直す
 
-文字起こしは、断片が確定するたびに録音ディレクトリの `transcript.txt` へ書き足される。
-要約で失敗した場合や、分割の途中で文字起こしが失敗した場合は、そこから作り直せる（STT の再実行なし）。
+文字起こしは、断片が確定するたびに `notes/transcripts/YYYY-MM/` の `.transcript.txt` へ書き足される。
+要約で失敗した場合や、分割の途中で文字起こしが失敗した場合は、そこから作り直せる（STT の再実行なし）。会議ノートは文字起こしと同じ名前で `notes/summaries/` に保存する。
 
 ```sh
-python -m app note ../data/recordings_YYYYMMDDHHMMSS/transcript.txt --title "定例MTG"
+python -m app note ../notes/transcripts/2026-09/2026-09-12-定例MTG.transcript.txt
 ```
 
 文字起こしからやり直すなら、録音ファイルをそのまま渡す。
 
 ```sh
-python -m app.cli ../data/recordings_YYYYMMDDHHMMSS/recording.wav --title "定例MTG"
+python -m app.cli ../notes/audio/2026-09/2026-09-12-定例MTG.wav --title "定例MTG"
 ```
 
 ## 保存先
 
-素の文字起こしと Claude の要約（会議ノート）は別のディレクトリに分け、それぞれを会議の月ごとのディレクトリに置く。
+Claude の要約（会議ノート）・素の文字起こし・録音は、`notes/` の中で種類ごとのディレクトリに分け、それぞれを会議の月ごとのディレクトリに置く。1 つの会議の 3 ファイルは、拡張子だけが違う同じ名前になる。
 
 ```
 notes/
 ├── summaries/                         # Claude の要約（会議ノート）
-│   ├── 2026-09/
-│   │   └── 2026-09-12-定例MTG.md
-│   └── 2026-12/
-└── transcripts/                       # 素の文字起こし（--keep-transcript / --transcribe-only のとき）
+│   └── 2026-09/
+│       └── 2026-09-12-定例MTG.md
+├── transcripts/                       # 素の文字起こし
+│   └── 2026-09/
+│       └── 2026-09-12-定例MTG.transcript.txt
+└── audio/                             # 録音（python -m app record のとき）
     └── 2026-09/
-        └── 2026-09-12-定例MTG.transcript.txt
+        └── 2026-09-12-定例MTG.wav
 ```
+
+会議名を内容から推定したときは、要約のあとで録音と文字起こしの名前も推定した会議名にそろえる。同じ日に同じ会議名があれば、3 つとも同じ連番（`-2` など）を付けて上書きしない。録音中は `notes/audio/YYYY-MM/.recording-YYYYMMDDHHMMSS/` に書き、停止後に会議の名前へ移す。
 
 月のディレクトリ名とファイル名の日付は、要約を実行した日ではなく**会議の日付**にする。3 日前の録音を今日要約しても、3 日前の日付で保存される。会議の日付は次の順に調べ、最初に分かったものを使う。
 
 1. `--date YYYY-MM-DD` の指定
-2. 録音ディレクトリ名 `recordings_YYYYMMDDHHMMSS`（録音を始めた日時。日をまたぐ会議も開始日になる）
-3. `YYYY-MM-DD` で始まるファイル名（`--transcribe-only` で保存した文字起こし）
+2. 録音を始めた日時（`python -m app record` のとき。日をまたぐ会議も開始日になる）
+3. `YYYY-MM-DD` で始まるファイル名（`notes/` に保存した文字起こしと録音）
 4. ファイルの更新日時
 5. いずれも無ければ今日
 
 4 と 5 は推測なので、決めた日付を処理の前に表示する。違う場合は `--date` で指定し直す。
 
-既存のノートは移動しない。以前の版で `notes/` 直下に保存したファイルは、必要なら手で置き直す。
-
 ## 仕組みと制限
 
-**録音** — macOS 標準の ScreenCaptureKit でシステム音声と既定マイクをミックスし、会議全体を 1 本の `recording.wav` に保存する。途中で分割しないので文章が切れず、文字起こしの精度が落ちにくい。録音中は画面の自動スリープを抑止する（画面が寝るとキャプチャが止まるため）。手動の画面ロックやディスプレイの切断で中断した場合は、取得できたぶんで会議ノートを作る。`.env` の `RECORDING_BLOCK_SECONDS` は録音ファイルへ書き出す単位（既定 15 秒）で、文字起こしの分割とは無関係。
+**録音** — macOS 標準の ScreenCaptureKit でシステム音声と既定マイクをミックスし、会議全体を 1 本の WAV に保存する。途中で分割しないので文章が切れず、文字起こしの精度が落ちにくい。録音中は画面の自動スリープを抑止する（画面が寝るとキャプチャが止まるため）。手動の画面ロックやディスプレイの切断で中断した場合は、取得できたぶんで会議ノートを作る。`.env` の `RECORDING_BLOCK_SECONDS` は録音ファイルへ書き出す単位（既定 15 秒）で、文字起こしの分割とは無関係。
 
 **文字起こし** — OpenAI `gpt-4o-transcribe-diarize`（話者分離あり）。API の制限に合わせて次を自動で行う。
 
@@ -169,8 +170,7 @@ local-meeting-notes/
 │   │   └── output/       # Markdown生成
 │   ├── tests/
 │   └── requirements.txt
-├── data/                  # 録音データ（git管理外）
-├── notes/                 # 出力先（git管理外）。summaries/ と transcripts/ を月ごとに分ける
+├── notes/                 # 出力先（git管理外）。summaries/・transcripts/・audio/ を月ごとに分ける
 ├── .env.example
 └── README.md
 ```
