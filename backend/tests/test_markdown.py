@@ -9,7 +9,7 @@ from app.llm import MeetingAnalysis, Task
 import tempfile
 from pathlib import Path
 
-from app.output.markdown import MeetingMetadata, render_meeting_note, write_transcript
+from app.output.markdown import MeetingMetadata, render_meeting_note, write_meeting_note, write_transcript
 
 
 class RenderMeetingNoteTest(unittest.TestCase):
@@ -65,9 +65,37 @@ class WriteTranscriptTest(unittest.TestCase):
             first = write_transcript(metadata, "[A] 0.00s–1.00s: 一回目", notes_dir=notes_dir)
             second = write_transcript(metadata, "[A] 0.00s–1.00s: 二回目", notes_dir=notes_dir)
 
+            self.assertEqual(first.parent, notes_dir / "transcripts" / "2026-10")
             self.assertEqual(first.name, "2026-10-13-定例MTG.transcript.txt")
             self.assertEqual(second.name, "2026-10-13-定例MTG-2.transcript.txt")
             self.assertEqual(first.read_text(encoding="utf-8"), "[A] 0.00s–1.00s: 一回目\n")
+
+
+
+class OutputLayoutTest(unittest.TestCase):
+    """要約と文字起こしを分け、会議の月ごとのディレクトリへ置くことを検証する。"""
+
+    def test_separates_summaries_and_transcripts_by_meeting_month(self) -> None:
+        """要約は summaries/、文字起こしは transcripts/ の、会議の月のディレクトリへ置く。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory)
+            analysis = MeetingAnalysis(summary=["確認した。"], decisions=[], open_questions=[], tasks=[])
+
+            september = write_meeting_note(
+                MeetingMetadata(title="定例MTG", date=date(2026, 9, 30)), analysis, notes_dir=notes_dir
+            )
+            december = write_meeting_note(
+                MeetingMetadata(title="定例MTG", date=date(2026, 12, 1)), analysis, notes_dir=notes_dir
+            )
+            transcript = write_transcript(
+                MeetingMetadata(title="定例MTG", date=date(2026, 9, 30)), "[A] 0.00s–1.00s: 発言", notes_dir=notes_dir
+            )
+
+            self.assertEqual(september, notes_dir / "summaries" / "2026-09" / "2026-09-30-定例MTG.md")
+            self.assertEqual(december, notes_dir / "summaries" / "2026-12" / "2026-12-01-定例MTG.md")
+            self.assertEqual(transcript, notes_dir / "transcripts" / "2026-09" / "2026-09-30-定例MTG.transcript.txt")
+            # 同じ日・同じ会議名でも、種類が違えば連番は付かない。
+            self.assertEqual(sorted(path.name for path in notes_dir.iterdir()), ["summaries", "transcripts"])
 
 
 if __name__ == "__main__":

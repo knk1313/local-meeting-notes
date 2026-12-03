@@ -16,6 +16,11 @@ TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "meeting_note.md
 INVALID_FILENAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 PLACEHOLDER_PATTERN = re.compile(r"\{\{(\w+)\}\}")
 
+#: NOTES_DIR の下で、Claudeの要約（会議ノート）を置くディレクトリ名。
+SUMMARIES_DIRNAME = "summaries"
+#: NOTES_DIR の下で、素の文字起こしを置くディレクトリ名。
+TRANSCRIPTS_DIRNAME = "transcripts"
+
 
 @dataclass(frozen=True)
 class MeetingMetadata:
@@ -67,9 +72,13 @@ def write_meeting_note(
     *,
     notes_dir: Path | None = None,
 ) -> Path:
-    """会議ノートをNOTES_DIRへ書き出し、保存先パスを返す。"""
+    """会議ノートを ``NOTES_DIR/summaries/YYYY-MM/`` へ書き出し、保存先パスを返す。
+
+    月は会議の日付（``metadata.date``）で決める。要約を実行した日ではない。
+    """
     content = render_meeting_note(metadata, analysis)
-    return _write_unique(_destination(notes_dir), metadata, ".md", content)
+    destination = _destination(notes_dir, SUMMARIES_DIRNAME, metadata.date)
+    return _write_unique(destination, metadata, ".md", content)
 
 
 def write_transcript(
@@ -78,13 +87,20 @@ def write_transcript(
     *,
     notes_dir: Path | None = None,
 ) -> Path:
-    """文字起こしだけをNOTES_DIRへ書き出し、保存先パスを返す。要約は行わない。"""
-    return _write_unique(_destination(notes_dir), metadata, ".transcript.txt", transcript.rstrip() + "\n")
+    """文字起こしだけを ``NOTES_DIR/transcripts/YYYY-MM/`` へ書き出し、保存先パスを返す。要約は行わない。"""
+    destination = _destination(notes_dir, TRANSCRIPTS_DIRNAME, metadata.date)
+    return _write_unique(destination, metadata, ".transcript.txt", transcript.rstrip() + "\n")
 
 
-def _destination(notes_dir: Path | None) -> Path:
+def month_directory(notes_dir: Path, kind: str, meeting_date: date) -> Path:
+    """種類（要約か文字起こしか）と会議の月から、保存先ディレクトリを返す。作成はしない。"""
+    return notes_dir / kind / meeting_date.strftime("%Y-%m")
+
+
+def _destination(notes_dir: Path | None, kind: str, meeting_date: date) -> Path:
     """出力先ディレクトリを解決し、無ければ作る。"""
-    destination = notes_dir if notes_dir is not None else settings.notes_dir
+    base = notes_dir if notes_dir is not None else settings.notes_dir
+    destination = month_directory(base, kind, meeting_date)
     destination.mkdir(parents=True, exist_ok=True)
     return destination
 

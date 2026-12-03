@@ -4,7 +4,7 @@ Mac で行う会議（Zoom / Meet / Teams 等）のシステム音声とマイ�
 STT と LLM は従量課金の API（OpenAI / Claude）を使い、月額固定費のかかる文字起こし SaaS を置き換える。
 
 ```
-録音 (recording.wav) → 圧縮・分割 → 文字起こし (OpenAI) → 要約・タスク抽出 (Claude) → notes/*.md
+録音 (recording.wav) → 圧縮・分割 → 文字起こし (OpenAI) → 要約・タスク抽出 (Claude) → notes/summaries/YYYY-MM/*.md
 ```
 
 ## 準備
@@ -30,7 +30,7 @@ cp ../.env.example ../.env
 python -m app record --title "定例MTG" --participant "田中" --tag project-a
 ```
 
-`Ctrl+C` で停止すると文字起こしと要約を行い、`notes/`（`.env` の `NOTES_DIR`）へ Markdown を保存する。
+`Ctrl+C` で停止すると文字起こしと要約を行い、`notes/summaries/YYYY-MM/`（`notes/` は `.env` の `NOTES_DIR`）へ Markdown を保存する。保存先の決まり方は「[保存先](#保存先)」を参照。
 録音データは `data/recordings_YYYYMMDDHHMMSS/` に残る（git 管理外）。やり直しに使うため自動では削除しないので、不要になったら手で消す。
 
 | オプション | 内容 |
@@ -38,8 +38,9 @@ python -m app record --title "定例MTG" --participant "田中" --tag project-a
 | `--title` | 会議名。未指定なら日時から自動生成 |
 | `--participant` | 参加者。複数指定可 |
 | `--tag` | タグ。複数指定可 |
-| `--keep-transcript` | 文字起こしだけの `.transcript.txt` もノートの隣に保存する（会議ノートには文字起こしを載せない） |
-| `--transcribe-only` | 文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは `notes/` に `.transcript.txt` として保存され、あとから `python -m app note` で会議ノートにできる |
+| `--keep-transcript` | 文字起こしだけの `.transcript.txt` も `notes/transcripts/YYYY-MM/` に保存する（会議ノートには文字起こしを載せない） |
+| `--date` | 会議の日付（`YYYY-MM-DD`）。未指定なら録音の日時から判断する |
+| `--transcribe-only` | 文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは `notes/transcripts/YYYY-MM/` に `.transcript.txt` として保存され、あとから `python -m app note` で会議ノートにできる |
 
 ### 音声ファイルから作る
 
@@ -63,6 +64,33 @@ python -m app note ../data/recordings_YYYYMMDDHHMMSS/transcript.txt --title "定
 ```sh
 python -m app.cli ../data/recordings_YYYYMMDDHHMMSS/recording.wav --title "定例MTG"
 ```
+
+## 保存先
+
+素の文字起こしと Claude の要約（会議ノート）は別のディレクトリに分け、それぞれを会議の月ごとのディレクトリに置く。
+
+```
+notes/
+├── summaries/                         # Claude の要約（会議ノート）
+│   ├── 2026-09/
+│   │   └── 2026-09-12-定例MTG.md
+│   └── 2026-12/
+└── transcripts/                       # 素の文字起こし（--keep-transcript / --transcribe-only のとき）
+    └── 2026-09/
+        └── 2026-09-12-定例MTG.transcript.txt
+```
+
+月のディレクトリ名とファイル名の日付は、要約を実行した日ではなく**会議の日付**にする。3 日前の録音を今日要約しても、3 日前の日付で保存される。会議の日付は次の順に調べ、最初に分かったものを使う。
+
+1. `--date YYYY-MM-DD` の指定
+2. 録音ディレクトリ名 `recordings_YYYYMMDDHHMMSS`（録音を始めた日時。日をまたぐ会議も開始日になる）
+3. `YYYY-MM-DD` で始まるファイル名（`--transcribe-only` で保存した文字起こし）
+4. ファイルの更新日時
+5. いずれも無ければ今日
+
+4 と 5 は推測なので、決めた日付を処理の前に表示する。違う場合は `--date` で指定し直す。
+
+既存のノートは移動しない。以前の版で `notes/` 直下に保存したファイルは、必要なら手で置き直す。
 
 ## 仕組みと制限
 
@@ -126,7 +154,7 @@ local-meeting-notes/
 │   ├── tests/
 │   └── requirements.txt
 ├── data/                  # 録音データ（git管理外）
-├── notes/                 # 会議ノートの出力先（git管理外）
+├── notes/                 # 出力先（git管理外）。summaries/ と transcripts/ を月ごとに分ける
 ├── .env.example
 └── README.md
 ```
