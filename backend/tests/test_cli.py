@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import os
 import tempfile
 import time
 import unittest
 from threading import Barrier
 from dataclasses import replace
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -22,6 +24,7 @@ from app.cli import (
     build_record_parser,
     format_transcript,
     main,
+    resolve_meeting_time,
     run_note,
     run_pipeline,
     run_record,
@@ -255,8 +258,13 @@ class CliTest(unittest.TestCase):
                 notes_dir=notes_dir,
             )
             self.assertTrue(output_path.is_file())
+            self.assertEqual(output_path.parent.parent, notes_dir / "summaries")
             self.assertIn("title: \"定例MTG\"", output_path.read_text(encoding="utf-8"))
-            self.assertTrue(output_path.with_suffix(".transcript.txt").is_file())
+            # 文字起こしは要約と同じファイルにも同じディレクトリにも置かず、transcripts/ の同じ月へ分ける。
+            transcripts = list((notes_dir / "transcripts").rglob("*.transcript.txt"))
+            self.assertEqual(len(transcripts), 1)
+            self.assertEqual(transcripts[0].parent.name, output_path.parent.name)
+            self.assertNotIn("確認しました。", output_path.read_text(encoding="utf-8"))
 
     def test_run_record_stops_before_recording_without_stt_key(self) -> None:
         """STTのキーが無い場合は、録音を始める前に止める。"""
@@ -433,7 +441,7 @@ class CliTest(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertEqual([path.name for path in provider.paths], [RECORDING_FILENAME])
             self.assertEqual(analyzer.transcripts, ["[A] 0.00s–1.00s: recording"])
-            note = next(notes_dir.glob("*.md")).read_text(encoding="utf-8")
+            note = next(notes_dir.rglob("*.md")).read_text(encoding="utf-8")
             self.assertNotIn("## 文字起こし", note)
 
     def test_run_record_keeps_transcript_before_summarizing(self) -> None:
@@ -533,7 +541,7 @@ class CliTest(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, 0)
-            self.assertTrue(next(notes_dir.glob("*.md")).is_file())
+            self.assertTrue(next(notes_dir.rglob("*.md")).is_file())
             # 理由は録音ヘルパーが表示済みなので、画面には続きだけを出す。
             self.assertIn("録音は途中で終了しましたが、取得できた0分00秒ぶんから会議ノートを作成します。", statuses)
 
@@ -574,7 +582,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual(provider.calls, 3)
         self.assertTrue(any("後に送り直します" in status for status in statuses))
-        self.assertTrue(any(notes_dir.glob("*.md")))
+        self.assertTrue(any(notes_dir.rglob("*.md")))
         self.assertIn("再開後の発言", (recording_dir / TRANSCRIPT_FILENAME).read_text(encoding="utf-8"))
 
     @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
@@ -677,6 +685,72 @@ class CliTest(unittest.TestCase):
             self.assertIn("復旧した会議", note_path.read_text(encoding="utf-8"))
             self.assertEqual(analyzer.transcripts, ["[A] 0.00s–1.00s: 復旧テストです"])
 
+    def test_run_note_saves_under_the_meeting_date_not_today(self) -> None:
+        """数日前の録音の文字起こしを今日要約しても、録音した日の月・日付で保存する。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            recording_dir = temporary_path / "data" / "recordings_20260912103000"
+            recording_dir.mkdir(parents=True)
+            transcript_path = recording_dir / TRANSCRIPT_FILENAME
+            transcript_path.write_text("[A] 0.00s–1.00s: 9月の会議\n", encoding="utf-8")
+            args = build_note_parser().parse_args([str(transcript_path), "--title", "9月の定例"])
+
+            note_path = run_note(args, analyzer=FakeAnalyzer(), notes_dir=temporary_path / "notes")
+
+            self.assertEqual(note_path, temporary_path / "notes" / "summaries" / "2026-09" / "2026-09-12-9月の定例.md")
+            self.assertIn("date: 2026-09-12", note_path.read_text(encoding="utf-8"))
+
+    def test_run_note_reads_date_from_transcript_saved_with_transcribe_only(self) -> None:
+        """``--transcribe-only`` で保存した文字起こしは、ファイル名の日付を会議の日付にする。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            transcript_path = temporary_path / "2026-11-28-週次.transcript.txt"
+            transcript_path.write_text("[A] 0.00s–1.00s: 発言\n", encoding="utf-8")
+            args = build_note_parser().parse_args([str(transcript_path), "--title", "週次"])
+
+            note_path = run_note(args, analyzer=FakeAnalyzer(), notes_dir=temporary_path / "notes")
+
+            self.assertEqual(note_path.parent, temporary_path / "notes" / "summaries" / "2026-11")
+            self.assertEqual(note_path.name, "2026-11-28-週次.md")
+
+    def test_date_option_overrides_detected_date(self) -> None:
+        """``--date`` を指定すれば、録音から判断した日付より優先する。"""
+        args = build_note_parser().parse_args(["data/recordings_20260912103000/transcript.txt", "--date", "2026-09-11"])
+
+        meeting_time = resolve_meeting_time(args, args.transcript_path)
+
+        self.assertEqual(meeting_time.date, date(2026, 9, 11))
+        self.assertTrue(meeting_time.certain)
+
+    def test_date_option_rejects_invalid_value(self) -> None:
+        """``--date`` に日付でない値を渡したら、引数の誤りとして止める。"""
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            build_note_parser().parse_args(["transcript.txt", "--date", "9月12日"])
+
+    def test_meeting_time_uses_recording_start_and_its_time_for_default_title(self) -> None:
+        """録音ディレクトリ名から、録音を始めた日時を読み取る。"""
+        args = argparse.Namespace(title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+
+        meeting_time = resolve_meeting_time(args, Path("data/recordings_20260930235900/recording.wav"))
+
+        self.assertEqual(meeting_time.date, date(2026, 9, 30))
+        self.assertEqual(meeting_time.started_at, datetime(2026, 9, 30, 23, 59, 0))
+        self.assertTrue(meeting_time.certain)
+
+    def test_meeting_time_falls_back_to_file_modified_time(self) -> None:
+        """手がかりのない音声ファイルは、更新日時の日付を会議の日付として推測する。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "meeting.m4a"
+            path.write_bytes(b"")
+            modified_at = datetime(2026, 10, 5, 15, 0, 0).timestamp()
+            os.utime(path, (modified_at, modified_at))
+            args = argparse.Namespace(title=None, participants=[], tags=[], keep_transcript=False, transcribe_only=False)
+
+            meeting_time = resolve_meeting_time(args, path)
+
+            self.assertEqual(meeting_time.date, date(2026, 10, 5))
+            self.assertFalse(meeting_time.certain)
+
     def test_record_parser_accepts_transcribe_only(self) -> None:
         """録音コマンドで、文字起こしで止める指定を受け付ける。"""
         self.assertTrue(build_record_parser().parse_args(["--transcribe-only"]).transcribe_only)
@@ -703,10 +777,11 @@ class CliTest(unittest.TestCase):
                 )
 
             self.assertEqual(exit_code, 0)
-            saved = sorted(path.name for path in notes_dir.iterdir())
+            saved = sorted(path for path in notes_dir.rglob("*") if path.is_file())
             self.assertEqual(len(saved), 1)
-            self.assertTrue(saved[0].endswith("-要約なし.transcript.txt"))
-            self.assertEqual((notes_dir / saved[0]).read_text(encoding="utf-8"), "[A] 0.00s–1.00s: recording\n")
+            self.assertEqual(saved[0].parent.parent, notes_dir / "transcripts")
+            self.assertTrue(saved[0].name.endswith("-要約なし.transcript.txt"))
+            self.assertEqual(saved[0].read_text(encoding="utf-8"), "[A] 0.00s–1.00s: recording\n")
             self.assertIn("python -m app note", statuses[-1])
             self.assertIn('--title "要約なし"', statuses[-1])
 
@@ -749,7 +824,8 @@ class CliTest(unittest.TestCase):
             )
 
             self.assertTrue(output_path.name.endswith("-定例MTG.transcript.txt"))
-            self.assertEqual([path.name for path in notes_dir.iterdir()], [output_path.name])
+            self.assertEqual(output_path.parent.parent, notes_dir / "transcripts")
+            self.assertEqual([path.name for path in notes_dir.iterdir()], ["transcripts"])
 
     def test_reports_transcription_progress_as_percentage(self) -> None:
         """区間が確定するたびの位置から、全体に対する割合を表示する。"""

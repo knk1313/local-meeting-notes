@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, Lock
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Sequence
@@ -42,6 +43,12 @@ RECORDING_FILENAME = "recording.wav"
 
 #: 文字起こし全文を残すファイル名。要約が失敗しても会議ノートを作り直せるようにする。
 TRANSCRIPT_FILENAME = "transcript.txt"
+
+#: 録音ディレクトリ名（``recordings_YYYYMMDDHHMMSS``）。録音を始めた日時を読み取る。
+RECORDING_DIR_PATTERN = re.compile(r"^recordings_(\d{14})$")
+
+#: ``YYYY-MM-DD-会議名`` のように日付で始まるファイル名。文字起こしだけを保存したファイルがこの形になる。
+DATED_FILENAME_PATTERN = re.compile(r"^(\d{4}-\d{2}-\d{2})")
 
 #: 録音が正常に終わり、会議ノートを保存した。
 EXIT_SUCCESS = 0
@@ -101,8 +108,24 @@ def _add_metadata_arguments(parser: argparse.ArgumentParser) -> None:
         "--tag", dest="tags", action="append", default=[], metavar="TAG", help="タグ（複数指定可）"
     )
     parser.add_argument(
-        "--keep-transcript", action="store_true", help="デバッグ用に文字起こしだけの .transcript.txt も保存する"
+        "--keep-transcript",
+        action="store_true",
+        help="文字起こしだけの .transcript.txt も NOTES_DIR/transcripts/YYYY-MM/ に保存する",
     )
+    parser.add_argument(
+        "--date",
+        type=_parse_date,
+        metavar="YYYY-MM-DD",
+        help="会議の日付。未指定なら録音の日時から判断する（保存先の月とファイル名に使う）",
+    )
+
+
+def _parse_date(text: str) -> date:
+    """``--date`` の値を日付として読む。"""
+    try:
+        return date.fromisoformat(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"日付は YYYY-MM-DD の形で指定してください: {text}") from exc
 
 
 def _add_transcribe_only_argument(parser: argparse.ArgumentParser) -> None:
@@ -110,13 +133,86 @@ def _add_transcribe_only_argument(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--transcribe-only",
         action="store_true",
-        help="文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは NOTES_DIR に .transcript.txt として保存する",
+        help="文字起こしで止め、要約（Claude API）を呼ばない。文字起こしは NOTES_DIR/transcripts/YYYY-MM/ に .transcript.txt として保存する",
     )
 
 
-def default_title() -> str:
-    """``--title`` 未指定時の会議タイトルを生成する。"""
-    return datetime.now().strftime("meeting-%Y%m%d-%H%M%S")
+def default_title(started_at: datetime | None = None) -> str:
+    """``--title`` 未指定時の会議タイトルを、会議の開始日時（不明なら現在時刻）から生成する。"""
+    return (started_at or datetime.now()).strftime("meeting-%Y%m%d-%H%M%S")
+
+
+@dataclass(frozen=True)
+class MeetingTime:
+    """会議がいつ行われたか。保存先の月・ファイル名・frontmatterの日付に使う。"""
+
+    date: date
+    #: 時刻まで分かる場合の開始日時。既定のタイトルに使う。
+    started_at: datetime | None
+    #: どこから判断したか。推測に頼ったときだけ利用者へ表示する。
+    source: str
+    #: 録音ディレクトリ名や引数のように確かな情報から決めたか。
+    certain: bool
+
+
+def resolve_meeting_time(args: argparse.Namespace, source_path: Path | None = None) -> MeetingTime:
+    """会議の日付を決める。要約を実行した日ではなく、会議が行われた日を返す。
+
+    次の順に調べ、最初に分かったものを使う。
+
+    1. ``--date`` の指定
+    2. ``recordings_YYYYMMDDHHMMSS`` の録音ディレクトリ名（録音を始めた日時）
+    3. ``YYYY-MM-DD`` で始まるファイル名（``--transcribe-only`` で保存した文字起こし）
+    4. ファイルの更新日時（録音を書き終えた日時に近い）
+    5. いずれも無ければ今日
+    """
+    explicit = getattr(args, "date", None)
+    if explicit is not None:
+        return MeetingTime(date=explicit, started_at=None, source="--date の指定", certain=True)
+
+    if source_path is not None:
+        for directory in (source_path, *source_path.parents):
+            match = RECORDING_DIR_PATTERN.match(directory.name)
+            if match is None:
+                continue
+            try:
+                started_at = datetime.strptime(match.group(1), "%Y%m%d%H%M%S")
+            except ValueError:
+                break
+            return MeetingTime(
+                date=started_at.date(), started_at=started_at, source="録音ディレクトリ名", certain=True
+            )
+
+        match = DATED_FILENAME_PATTERN.match(source_path.name)
+        if match is not None:
+            try:
+                return MeetingTime(
+                    date=date.fromisoformat(match.group(1)), started_at=None, source="ファイル名", certain=True
+                )
+            except ValueError:
+                pass
+
+        try:
+            modified_at = datetime.fromtimestamp(source_path.stat().st_mtime)
+        except OSError:
+            pass
+        else:
+            return MeetingTime(
+                date=modified_at.date(), started_at=None, source="ファイルの更新日時", certain=False
+            )
+
+    today = datetime.now()
+    return MeetingTime(date=today.date(), started_at=None, source="今日の日付", certain=False)
+
+
+def _report_meeting_time(meeting_time: MeetingTime, report_status: Callable[[str], None]) -> None:
+    """推測で決めた会議の日付を、直し方と一緒に知らせる。"""
+    if meeting_time.certain:
+        return
+    report_status(
+        f"会議の日付を {meeting_time.date.isoformat()} としました（{meeting_time.source}から判断）。"
+        "違う場合は --date YYYY-MM-DD で指定してください。"
+    )
 
 
 def format_transcript(segments: list[Segment]) -> str:
@@ -141,6 +237,9 @@ def run_pipeline(
     """文字起こしから要約、Markdown出力までを順に実行する。"""
     _ensure_providers_configured(stt_provider, analyzer, transcribe_only=args.transcribe_only)
     audio_path = args.audio_path.expanduser()
+    # 推測した日付は、料金のかかる文字起こしの前に知らせる。違えば止めて --date で指定し直せる。
+    meeting_time = resolve_meeting_time(args, audio_path)
+    _report_meeting_time(meeting_time, print)
 
     # 録音の経路と同じく、発話の無い音声は料金のかかるSTTへ送らない。
     # 利用者のファイルなので削除はしない。
@@ -154,8 +253,10 @@ def run_pipeline(
         raise NoSpeechError("文字起こし結果が空でした。会議ノートは作成しません。")
 
     if args.transcribe_only:
-        return _write_transcript_only(args, transcript, notes_dir=notes_dir or settings.notes_dir)
-    return _write_analysis_result(args, transcript, notes_dir=notes_dir or settings.notes_dir, analyzer=analyzer)
+        return _write_transcript_only(args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir)
+    return _write_analysis_result(
+        args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir, analyzer=analyzer
+    )
 
 
 def run_note(
@@ -171,7 +272,12 @@ def run_note(
     if not transcript:
         raise ValueError(f"文字起こしが空です: {transcript_path}")
 
-    return _write_analysis_result(args, transcript, notes_dir=notes_dir or settings.notes_dir, analyzer=analyzer)
+    # 文字起こしから作り直すときも、要約した日ではなく会議の日付で保存する。
+    meeting_time = resolve_meeting_time(args, transcript_path)
+    _report_meeting_time(meeting_time, print)
+    return _write_analysis_result(
+        args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir, analyzer=analyzer
+    )
 
 
 def run_record(
@@ -185,6 +291,13 @@ def run_record(
 ) -> int:
     """録音を1ファイルとして取り、停止後にまとめて文字起こしして会議ノートを保存する。"""
     _ensure_providers_configured(stt_provider, analyzer, transcribe_only=args.transcribe_only)
+    # 日をまたいで録音・文字起こしをしても、録音を始めた日の会議として保存する。
+    started_at = datetime.now()
+    meeting_time = (
+        resolve_meeting_time(args)
+        if getattr(args, "date", None) is not None
+        else MeetingTime(date=started_at.date(), started_at=started_at, source="録音の開始日時", certain=True)
+    )
     output_dir = _resolve_recording_output_dir()
     recording_path = output_dir / RECORDING_FILENAME
     active_recorder = recorder if recorder is not None else MacOsAudioRecorder()
@@ -239,11 +352,14 @@ def run_record(
 
     report_status(f"文字起こしを保存しました: {transcript_path}（所要 {_elapsed(transcription_started)}）")
     if args.transcribe_only:
-        _write_transcript_only(args, transcript, notes_dir=notes_dir or settings.notes_dir, report_status=report_status)
+        _write_transcript_only(
+            args, transcript, meeting_time, notes_dir=notes_dir or settings.notes_dir, report_status=report_status
+        )
         return EXIT_SUCCESS
     _write_analysis_result(
         args,
         transcript,
+        meeting_time,
         notes_dir=notes_dir or settings.notes_dir,
         analyzer=analyzer,
         report_status=report_status,
@@ -498,12 +614,13 @@ def _resolve_recording_output_dir() -> Path:
 def _write_transcript_only(
     args: argparse.Namespace,
     transcript: str,
+    meeting_time: MeetingTime,
     *,
     notes_dir: Path,
     report_status: Callable[[str], None] = print,
 ) -> Path:
     """要約を行わずに文字起こしだけを保存し、あとから会議ノートを作る手順を案内する。"""
-    metadata = _metadata(args)
+    metadata = _metadata(args, meeting_time)
     output_path = write_transcript(metadata, transcript, notes_dir=notes_dir)
     report_status(f"文字起こしを保存しました: {output_path}")
     report_status(
@@ -513,19 +630,30 @@ def _write_transcript_only(
     return output_path
 
 
-def _metadata(args: argparse.Namespace) -> MeetingMetadata:
-    """コマンドライン引数から会議ノートのメタデータを組み立てる。"""
+def _metadata(args: argparse.Namespace, meeting_time: MeetingTime) -> MeetingMetadata:
+    """コマンドライン引数と会議の日付から、会議ノートのメタデータを組み立てる。"""
     return MeetingMetadata(
-        title=args.title or default_title(),
-        date=date.today(),
+        title=args.title or _default_title_for(meeting_time),
+        date=meeting_time.date,
         participants=args.participants,
         tags=args.tags,
     )
 
 
+def _default_title_for(meeting_time: MeetingTime) -> str:
+    """会議の日時から既定のタイトルを作る。時刻が分からなければ日付だけにする。
+
+    要約を実行した時刻を使うと、ファイル名の日付とタイトルの日付が食い違うため。
+    """
+    if meeting_time.started_at is not None:
+        return default_title(meeting_time.started_at)
+    return meeting_time.date.strftime("meeting-%Y%m%d")
+
+
 def _write_analysis_result(
     args: argparse.Namespace,
     transcript: str,
+    meeting_time: MeetingTime,
     *,
     notes_dir: Path,
     analyzer: MeetingAnalyzer | None,
@@ -538,12 +666,12 @@ def _write_analysis_result(
     analysis = meeting_analyzer.analyze(transcript)
 
     report_status("Markdownを書き出し中...")
-    output_path = write_meeting_note(_metadata(args), analysis, notes_dir=notes_dir)
+    metadata = _metadata(args, meeting_time)
+    output_path = write_meeting_note(metadata, analysis, notes_dir=notes_dir)
 
     if args.keep_transcript:
-        transcript_path = output_path.with_suffix(".transcript.txt")
-        transcript_path.write_text(transcript + "\n", encoding="utf-8")
-        report_status(f"デバッグ用文字起こし: {transcript_path}")
+        transcript_path = write_transcript(metadata, transcript, notes_dir=notes_dir)
+        report_status(f"文字起こしを保存しました: {transcript_path}")
 
     report_status(f"会議ノートを保存しました: {output_path}（要約の所要 {_elapsed(started)}）")
     return output_path
