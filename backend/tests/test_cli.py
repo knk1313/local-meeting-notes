@@ -673,14 +673,20 @@ class CliTest(unittest.TestCase):
         self.assertEqual(saved_files(notes_dir), [])
         self.assertEqual(list(notes_dir.iterdir()) if notes_dir.exists() else [], [])
 
-    def test_run_record_discards_recording_without_speech(self) -> None:
-        """文字起こし結果が空の場合も、会議ノートを作らず録音データを破棄する。"""
+    def test_run_record_keeps_recording_when_transcript_is_empty(self) -> None:
+        """音のある録音で文字起こし結果だけが空なら、会議ノートは作らず録音を残す。
+
+        STT の取りこぼしでも空になりうるため、録り直せない録音を消さない。
+        """
         exit_code, statuses, notes_dir = self._run_record(FakeMeetingRecorder(), SilentSttProvider())
 
         self.assertEqual(exit_code, EXIT_NO_SPEECH)
-        self.assertEqual(statuses[-1], "発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
-        self.assertEqual(saved_files(notes_dir), [])
-        self.assertEqual(list(notes_dir.iterdir()) if notes_dir.exists() else [], [])
+        audio = saved_file(notes_dir, "audio")
+        self.assertTrue(audio.is_file())
+        self.assertEqual(saved_files(notes_dir, "transcripts"), [])
+        self.assertEqual(saved_files(notes_dir, "summaries"), [])
+        self.assertIn("録音は残してあります", statuses[-1])
+        self.assertIn(str(audio), statuses[-1])
 
     @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
     def test_resends_after_connection_is_lost(self) -> None:
