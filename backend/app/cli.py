@@ -64,7 +64,7 @@ PARTICIPANT_SEPARATORS = re.compile(r"[,、，]")
 EXIT_SUCCESS = 0
 #: 録音または文字起こしに失敗した。録音データは調査のため残す。
 EXIT_FAILED = 1
-#: 発話を検出できず、会議ノートを生成しなかった。録音データは破棄する。
+#: 発話を検出できず、会議ノートを生成しなかった。無音の録音は破棄し、文字起こしだけが空の録音は残す。
 EXIT_NO_SPEECH = 2
 
 
@@ -415,8 +415,9 @@ def run_record(
 
     transcript = format_transcript(segments)
     if not transcript:
-        _discard_files(files, notes_root, report_status)
-        report_status("発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
+        # 無音判定を通った録音なので、STT の取りこぼしでも空になりうる。録り直せない録音は消さない。
+        _discard_transcript(files, notes_root, report_status)
+        report_status(_empty_transcript_message(files.audio))
         return EXIT_NO_SPEECH
 
     report_status(f"文字起こしを保存しました: {files.transcript}（所要 {_elapsed(transcription_started)}）")
@@ -676,15 +677,23 @@ def _remove_directory(directory: Path, notes_dir: Path, report_status: Callable[
     _prune_empty_directories(directory.parent, notes_dir)
 
 
-def _discard_files(files: MeetingFiles, notes_dir: Path, report_status: Callable[[str], None]) -> None:
-    """会議ノートにならなかった録音と文字起こしを削除する。失敗しても処理は続ける。"""
-    for path in (files.audio, files.transcript):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:
-            report_status(f"録音データを削除できませんでした: {path}（{exc}）")
-    for path in (files.summary, files.transcript, files.audio):
+def _discard_transcript(files: MeetingFiles, notes_dir: Path, report_status: Callable[[str], None]) -> None:
+    """中身の無い文字起こしを削除する。録音は残す。失敗しても処理は続ける。"""
+    try:
+        files.transcript.unlink(missing_ok=True)
+    except OSError as exc:
+        report_status(f"空の文字起こしを削除できませんでした: {files.transcript}（{exc}）")
+    for path in (files.summary, files.transcript):
         _prune_empty_directories(path.parent, notes_dir)
+
+
+def _empty_transcript_message(recording_path: Path) -> str:
+    """文字起こしが空だったことと、残した録音からやり直す手立てを伝える。"""
+    return (
+        "文字起こし結果が空でした。会議ノートは作成していません。\n"
+        f"録音は残してあります: {recording_path}\n"
+        f"`python -m app.cli {recording_path}` で文字起こしからやり直せます。"
+    )
 
 
 def _prune_empty_directories(directory: Path, notes_dir: Path) -> None:
