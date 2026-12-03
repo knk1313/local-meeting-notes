@@ -66,6 +66,40 @@ class ClaudeAnalyzerResponseTest(unittest.TestCase):
         self.assertEqual(analysis.tasks[0].assignee, "田中")
         self.assertIsNone(analysis.tasks[0].due_date)
 
+    def test_parses_inferred_title_and_participants(self) -> None:
+        """推定した会議名と参加者を取り出し、空の名前は除く。"""
+        payload = {
+            "title": " 新機能の仕様確認 ",
+            "participants": ["田中", " ", "佐藤"],
+            "summary": [],
+            "decisions": [],
+            "open_questions": [],
+            "tasks": [],
+        }
+        analyzer, _ = self._analyzer(_text_response(json.dumps(payload, ensure_ascii=False)))
+
+        analysis = analyzer.analyze(TRANSCRIPT)
+
+        self.assertEqual(analysis.title, "新機能の仕様確認")
+        self.assertEqual(analysis.participants, ["田中", "佐藤"])
+
+    def test_treats_missing_or_empty_title_as_not_inferred(self) -> None:
+        """会議名が空や欠落でも要約は捨てず、推定できなかったものとして扱う。"""
+        for title in ("", None):
+            payload = {"title": title, "summary": ["確認した"], "decisions": [], "open_questions": [], "tasks": []}
+            analyzer, _ = self._analyzer(_text_response(json.dumps(payload, ensure_ascii=False)))
+
+            analysis = analyzer.analyze(TRANSCRIPT)
+
+            self.assertIsNone(analysis.title)
+            self.assertEqual(analysis.participants, [])
+            self.assertEqual(analysis.summary, ["確認した"])
+
+    def test_requires_title_and_participants_in_schema(self) -> None:
+        """構造化出力で会議名と参加者も必ず返させる。"""
+        self.assertIn("title", MEETING_ANALYSIS_SCHEMA["required"])
+        self.assertIn("participants", MEETING_ANALYSIS_SCHEMA["required"])
+
     def test_reports_truncated_response(self) -> None:
         """上限で切れた応答は、JSONの失敗ではなく長さの問題として伝える。"""
         analyzer, _ = self._analyzer(_text_response('{"summary": [', stop_reason="max_tokens"))

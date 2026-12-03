@@ -20,7 +20,7 @@ from app.audio.compress import audio_duration_seconds, compress_for_transcriptio
 from app.audio.level import is_silent
 from app.audio.wav import WavInfo, read_info
 from app.audio.split import split_for_transcription
-from app.llm import LlmError, MeetingAnalyzer, create_default_analyzer
+from app.llm import LlmError, MeetingAnalysis, MeetingAnalyzer, create_default_analyzer
 from app.output import MeetingMetadata, write_meeting_note, write_transcript
 from app.power import prevent_idle_sleep
 from app.settings import PROJECT_ROOT, settings
@@ -49,6 +49,9 @@ RECORDING_DIR_PATTERN = re.compile(r"^recordings_(\d{14})$")
 
 #: ``YYYY-MM-DD-会議名`` のように日付で始まるファイル名。文字起こしだけを保存したファイルがこの形になる。
 DATED_FILENAME_PATTERN = re.compile(r"^(\d{4}-\d{2}-\d{2})")
+
+#: 参加者の入力を区切る文字。名前の中の空白（「田中 太郎」）は区切らない。
+PARTICIPANT_SEPARATORS = re.compile(r"[,、，]")
 
 #: 録音が正常に終わり、会議ノートを保存した。
 EXIT_SUCCESS = 0
@@ -100,9 +103,16 @@ def build_record_parser() -> argparse.ArgumentParser:
 
 def _add_metadata_arguments(parser: argparse.ArgumentParser) -> None:
     """会議ノートに付与する共通メタデータ引数を追加する。"""
-    parser.add_argument("--title", help="会議タイトル（未指定時は日時から自動生成）")
     parser.add_argument(
-        "--participant", dest="participants", action="append", default=[], metavar="NAME", help="参加者名（複数指定可）"
+        "--title", help="会議タイトル（未指定なら実行時に尋ねる。省略すると要約時に内容から推定する）"
+    )
+    parser.add_argument(
+        "--participant",
+        dest="participants",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="参加者名（複数指定可。未指定なら実行時に尋ねる。省略すると要約時に内容から推定する）",
     )
     parser.add_argument(
         "--tag", dest="tags", action="append", default=[], metavar="TAG", help="タグ（複数指定可）"
@@ -213,6 +223,44 @@ def _report_meeting_time(meeting_time: MeetingTime, report_status: Callable[[str
         f"会議の日付を {meeting_time.date.isoformat()} としました（{meeting_time.source}から判断）。"
         "違う場合は --date YYYY-MM-DD で指定してください。"
     )
+
+
+def ask_missing_meeting_info(
+    args: argparse.Namespace,
+    *,
+    input_fn: Callable[[str], str] = input,
+    interactive: bool | None = None,
+) -> argparse.Namespace:
+    """引数で指定されなかった会議名と参加者を、その場で尋ねる。
+
+    どちらも任意で、Enterだけなら空のまま返す。空の項目は、要約のときにClaudeが内容から推定する。
+    端末から実行していない（標準入力がTTYでない）ときは尋ねない。
+    """
+    if interactive is None:
+        interactive = sys.stdin.isatty()
+    if not interactive:
+        return args
+
+    title = args.title
+    participants = list(args.participants)
+    if not title:
+        title = _ask(input_fn, "会議名（Enterで省略すると内容から推定）: ") or None
+    if not participants:
+        answer = _ask(input_fn, "参加者（「、」区切り。Enterで省略すると内容から推定）: ")
+        participants = [name.strip() for name in PARTICIPANT_SEPARATORS.split(answer) if name.strip()]
+    return argparse.Namespace(**{**vars(args), "title": title, "participants": participants})
+
+
+def _ask(input_fn: Callable[[str], str], prompt: str) -> str:
+    """1行だけ尋ねる。入力が閉じていたら省略として扱う。"""
+    try:
+        return input_fn(prompt).strip()
+    except EOFError:
+        return ""
+    except KeyboardInterrupt:
+        # 入力中の Ctrl+C は、何も始めずに終わる合図として扱う。
+        print()
+        raise SystemExit(130) from None
 
 
 def format_transcript(segments: list[Segment]) -> str:
@@ -630,14 +678,31 @@ def _write_transcript_only(
     return output_path
 
 
-def _metadata(args: argparse.Namespace, meeting_time: MeetingTime) -> MeetingMetadata:
-    """コマンドライン引数と会議の日付から、会議ノートのメタデータを組み立てる。"""
+def _metadata(
+    args: argparse.Namespace, meeting_time: MeetingTime, analysis: MeetingAnalysis | None = None
+) -> MeetingMetadata:
+    """会議ノートのメタデータを組み立てる。
+
+    会議名と参加者は、引数（または入力）を優先し、無ければ要約時にClaudeが推定した値を使う。
+    """
+    inferred_title = analysis.title if analysis is not None else None
+    inferred_participants = analysis.participants if analysis is not None else []
     return MeetingMetadata(
-        title=args.title or _default_title_for(meeting_time),
+        title=args.title or inferred_title or _default_title_for(meeting_time),
         date=meeting_time.date,
-        participants=args.participants,
+        participants=args.participants or inferred_participants,
         tags=args.tags,
     )
+
+
+def _report_inferred_info(
+    args: argparse.Namespace, analysis: MeetingAnalysis, report_status: Callable[[str], None]
+) -> None:
+    """内容から推定した会議名・参加者を知らせる。指定された項目は推定を使わないので知らせない。"""
+    if not args.title and analysis.title:
+        report_status(f"会議名を内容から推定しました: {analysis.title}")
+    if not args.participants and analysis.participants:
+        report_status(f"参加者を内容から推定しました: {'、'.join(analysis.participants)}")
 
 
 def _default_title_for(meeting_time: MeetingTime) -> str:
@@ -665,8 +730,9 @@ def _write_analysis_result(
     meeting_analyzer = analyzer if analyzer is not None else create_default_analyzer()
     analysis = meeting_analyzer.analyze(transcript)
 
+    _report_inferred_info(args, analysis, report_status)
     report_status("Markdownを書き出し中...")
-    metadata = _metadata(args, meeting_time)
+    metadata = _metadata(args, meeting_time, analysis)
     output_path = write_meeting_note(metadata, analysis, notes_dir=notes_dir)
 
     if args.keep_transcript:
@@ -696,13 +762,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 def _dispatch(arguments: list[str]) -> int:
     """サブコマンドに応じて処理を振り分け、終了コードを返す。"""
     try:
+        # 会議名・参加者が引数に無ければ、処理を始める前に尋ねる（任意）。
         if arguments[:1] == ["record"]:
-            args = build_record_parser().parse_args(arguments[1:])
+            args = ask_missing_meeting_info(build_record_parser().parse_args(arguments[1:]))
             return run_record(args)
         if arguments[:1] == ["note"]:
-            run_note(build_note_parser().parse_args(arguments[1:]))
+            run_note(ask_missing_meeting_info(build_note_parser().parse_args(arguments[1:])))
             return 0
-        args = build_parser().parse_args(arguments)
+        args = ask_missing_meeting_info(build_parser().parse_args(arguments))
         run_pipeline(args)
     except NoSpeechError as exc:
         # 失敗ではなく、録音の経路と同じ「発話なし」の結果として伝える。
