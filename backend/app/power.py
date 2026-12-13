@@ -40,10 +40,13 @@ def _start_caffeinate() -> subprocess.Popen[bytes] | None:
         return None
     try:
         # -w: このプロセスが異常終了しても、caffeinate が残り続けないようにする。
+        # start_new_session: 録音を止める端末の Ctrl+C（プロセスグループへの SIGINT）で
+        # caffeinate まで終わり、その後の文字起こし・要約の間に抑止が切れないようにする。
         return subprocess.Popen(
             [command, "-i", "-w", str(os.getpid())],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,
         )
     except OSError:
         return None

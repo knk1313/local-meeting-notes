@@ -25,6 +25,15 @@ class PreventIdleSleepTest(unittest.TestCase):
 
     @patch("app.power.shutil.which", return_value="/usr/bin/caffeinate")
     @patch("app.power.subprocess.Popen")
+    def test_starts_caffeinate_in_own_session(self, popen: MagicMock, _which: MagicMock) -> None:
+        """録音を止める Ctrl+C で一緒に終わらないよう、別のセッションで起動する。"""
+        with prevent_idle_sleep():
+            pass
+
+        self.assertIs(popen.call_args.kwargs.get("start_new_session"), True)
+
+    @patch("app.power.shutil.which", return_value="/usr/bin/caffeinate")
+    @patch("app.power.subprocess.Popen")
     def test_stops_caffeinate_when_processing_fails(self, popen: MagicMock, _which: MagicMock) -> None:
         """処理が例外で終わっても止める。"""
         with self.assertRaises(RuntimeError):
