@@ -48,6 +48,29 @@ class LevelTest(unittest.TestCase):
         self.assertIsNotNone(level)
         self.assertAlmostEqual(level, expected, delta=0.01)
 
+    def test_short_speech_in_a_long_recording_is_not_silence(self) -> None:
+        """長い録音の一部にしか発話がなくても、全体を走査して無音と判定しない。
+
+        録音全体の平均では閾値を下回る小さく短い発話を、末尾に置いて確かめる。
+        """
+        path = self.directory / "mostly-silent.wav"
+        speech = tone(seconds=0.05, amplitude=0.02)
+        samples = silence(seconds=60.0)
+        samples[-len(speech):] = speech
+        write_float_wav(path, samples)
+        overall = (sum(sample * sample for sample in samples) / len(samples)) ** 0.5
+        self.assertLess(overall, SILENCE_RMS_THRESHOLD)  # 平均だけで決めると消えてしまう録音
+
+        self.assertFalse(is_silent(path))
+
+    def test_long_silence_is_detected_to_the_end(self) -> None:
+        """全体が無音の長い録音は、末尾まで測ったうえで無音と判定する。"""
+        path = self.directory / "long-silent.wav"
+        write_float_wav(path, silence(seconds=10.0))
+
+        self.assertEqual(rms_level(path), 0.0)
+        self.assertTrue(is_silent(path))
+
     def test_unknown_format_is_not_treated_as_silence(self) -> None:
         """読み取れないファイルは、取りこぼさないようSTTへ送る。"""
         path = self.directory / "broken.wav"
