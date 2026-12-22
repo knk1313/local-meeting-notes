@@ -13,13 +13,15 @@
 
 ## コマンド
 
-作業は `backend/` で行う。仮想環境は `backend/.venv`。
+Python の作業は `backend/`、メニューバーアプリの作業は `mac-app/` で行う。仮想環境は `backend/.venv`。
 
 | 用途 | コマンド |
 |---|---|
 | 仮想環境の有効化 | `source .venv/bin/activate` |
 | 依存インストール | `pip install -r requirements.txt` |
 | テスト | `python -m unittest discover -s tests -t tests` |
+| アプリのビルド（`mac-app/`、macOS） | `swift build`（`.app` を作るのは `./build.sh`） |
+| アプリのテスト（`mac-app/`、macOS） | `swift test` |
 
 ## git 操作
 

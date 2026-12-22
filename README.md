@@ -21,6 +21,7 @@ cp ../.env.example ../.env
 
 `.env` に `OPENAI_API_KEY`・`ANTHROPIC_API_KEY`・`CLAUDE_MODEL` を設定する（Identity-linked key なら `ANTHROPIC_WORKSPACE_ID` も）。
 初回の録音開始時に、ターミナルへマイクと画面収録の許可を求められる。
+メニューバーアプリも、この `backend/.venv` と `.env` を使う。
 
 ## 使い方
 
@@ -79,6 +80,34 @@ python -m app note ../notes/transcripts/2026-09/2026-09-12-定例MTG.transcript.
 ```sh
 python -m app.cli ../notes/audio/2026-09/2026-09-12-定例MTG.wav --title "定例MTG"
 ```
+
+## メニューバーアプリ
+
+ターミナルを開かずに、録音の開始と停止から会議ノートの作成までを行う。上の CLI を裏で呼ぶだけで、保存先も同じ。自分の Mac で使う前提で、配布と公証はしない。
+
+### 作り方
+
+```sh
+cd mac-app
+./build.sh --install   # /Applications に置く。--install なしなら mac-app/build/ に作るだけ
+```
+
+アプリはビルドしたリポジトリの場所を覚える。リポジトリを移したら、作り直すか、アプリの設定で場所を選び直す。
+
+### 初回の許可
+
+最初の録音で、マイクと画面収録を許可する。通知は任意で、許可しなくても使える。
+署名は既定で ad-hoc なので、作り直すたびに許可を求め直されることがある。手元の証明書があれば `CODESIGN_IDENTITY="証明書の名前" ./build.sh --install` で指定する。
+
+### 使い方
+
+メニューバーのアイコンから「録音を開始」を押す。会議名・参加者・タグは任意で、空なら内容から推定する。「録音を停止」を押すと、文字起こしと要約が行われる。音声ファイルや、保存した文字起こしからも作れる。
+
+### 制限
+
+- 一度に動かす処理は 1 つ
+- 録音中の終了は確認が出る。処理中に終了しても、文字起こしと保存は裏で続く（終了後は通知が出ない）
+- ログは `~/Library/Logs/Local Meeting Notes/` に、新しい 20 回分を残す
 
 ## 保存先
 
@@ -171,6 +200,11 @@ local-meeting-notes/
 │   │   └── output/       # Markdown生成
 │   ├── tests/
 │   └── requirements.txt
+├── mac-app/               # メニューバーアプリ（SwiftUI）
+│   ├── Core/              # 引数・イベント・状態・子プロセス（画面なし）
+│   ├── App/               # 画面
+│   ├── Tests/
+│   └── build.sh           # .app を作る
 ├── notes/                 # 出力先（git管理外）。summaries/・transcripts/・audio/ を月ごとに分ける
 ├── .env.example
 └── README.md
