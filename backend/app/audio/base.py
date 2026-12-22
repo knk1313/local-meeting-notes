@@ -21,3 +21,8 @@ class AudioRecorder(ABC):
     def last_error(self) -> str | None:
         """録音が失敗した理由。取得できない実装ではNoneを返す。"""
         return None
+
+    @property
+    def interrupted(self) -> bool:
+        """録音中や準備中に、利用者の停止操作（SIGINT）を受けたか。"""
+        return False

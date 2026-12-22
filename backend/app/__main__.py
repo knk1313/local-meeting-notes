@@ -1,7 +1,9 @@
 """``python -m app`` のモジュールエントリポイント。"""
 
-from app.cli import main
-
-
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # 読み込みの途中に停止操作が届いても、traceback を出さずに終わる。
+    try:
+        from app.cli import run
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    run()
