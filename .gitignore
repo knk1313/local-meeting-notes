@@ -42,6 +42,9 @@ backend/app/audio/**/*.pyc
 notes/*
 !notes/.gitkeep
 
+# --- 旧ロジックの録音データ（data/recordings_*。現在は notes/ に保存する） ---
+data/
+
 # --- エディタ / OS ---
 .vscode/*
 !.vscode/extensions.json
