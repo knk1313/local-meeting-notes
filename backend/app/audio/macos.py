@@ -8,8 +8,10 @@ import subprocess
 import sys
 import time
 from collections import deque
-from threading import Lock, Thread
+from contextlib import contextmanager
+from threading import Lock, Thread, current_thread, main_thread
 from pathlib import Path
+from typing import Iterator
 
 from app.audio.base import AudioCaptureError, AudioRecorder
 from app.settings import PROJECT_ROOT
@@ -54,6 +56,12 @@ class MacOsAudioRecorder(AudioRecorder):
         self._process_lock = Lock()
         self._error_lines: deque[str] = deque(maxlen=RETAINED_ERROR_LINES)
         self._error_reader: Thread | None = None
+        self._interrupted = False
+
+    @property
+    def interrupted(self) -> bool:
+        """録音中や準備中に、利用者の停止操作（SIGINT）を受けたか。"""
+        return self._interrupted
 
     @property
     def last_error(self) -> str | None:
@@ -62,16 +70,24 @@ class MacOsAudioRecorder(AudioRecorder):
 
     def record(self, output_dir: Path, block_seconds: int) -> int:
         """ネイティブ録音ヘルパーを起動し、停止されるまで待機する。"""
-        process = self.start(output_dir, block_seconds)
+        self._interrupted = False
+        process: subprocess.Popen[bytes] | None = None
         try:
+            process = self.start(output_dir, block_seconds)
             exit_code = process.wait()
         except KeyboardInterrupt:
+            self._interrupted = True
+            # 起動の途中で届いた場合も、起動済みのヘルパーは止めてから戻る。
+            process = self._process
+            if process is None:
+                raise
             self.request_stop()
             exit_code = process.wait()
         finally:
             if self._error_reader is not None:
                 self._error_reader.join(timeout=2)
-            self._clear_process(process)
+            if process is not None:
+                self._clear_process(process)
         # シグナルで落ちたときはstderrに理由が出ないため、終了の仕方から理由を補う。
         if not self._error_lines:
             reason = _signal_reason(exit_code)
@@ -85,7 +101,7 @@ class MacOsAudioRecorder(AudioRecorder):
         binary_path = self._build_binary()
         output_dir.mkdir(parents=True, exist_ok=True)
 
-        with self._process_lock:
+        with _deferred_interrupt(), self._process_lock:
             if self._process is not None and self._process.poll() is None:
                 raise AudioCaptureError("すでに録音中です。")
             self._error_lines.clear()
@@ -199,6 +215,25 @@ class MacOsAudioRecorder(AudioRecorder):
         except subprocess.CalledProcessError as exc:
             raise AudioCaptureError("macOS録音ヘルパーのビルドに失敗しました。") from exc
         return BINARY_PATH
+
+
+@contextmanager
+def _deferred_interrupt() -> Iterator[None]:
+    """ブロックを抜けるまで SIGINT を保留する。
+
+    ヘルパーの起動と記録の間で中断すると、止められない録音が残るため。
+    """
+    if current_thread() is not main_thread() or signal.getsignal(signal.SIGINT) is not signal.default_int_handler:
+        yield
+        return
+    received: list[int] = []
+    signal.signal(signal.SIGINT, lambda number, _frame: received.append(number))
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    if received:
+        raise KeyboardInterrupt
 
 
 def _signal_reason(exit_code: int) -> str | None:

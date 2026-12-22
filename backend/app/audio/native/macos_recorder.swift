@@ -328,6 +328,20 @@ final class RecordingMixer {
     }
 }
 
+/// 呼び出し元（メニューバーアプリ）へ、録音が始まったことを知らせる。書けなくても録音は続ける。
+func reportRecordingStarted() {
+    guard let path = ProcessInfo.processInfo.environment["LMN_EVENTS_PATH"], !path.isEmpty else {
+        return
+    }
+    let descriptor = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+    guard descriptor >= 0 else {
+        return
+    }
+    defer { close(descriptor) }
+    let line = "{\"event\":\"recording_started\"}\n"
+    _ = line.withCString { write(descriptor, $0, strlen($0)) }
+}
+
 @available(macOS 15.0, *)
 final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
     private let arguments: RecorderArguments
@@ -371,6 +385,7 @@ final class Recorder: NSObject, SCStreamOutput, SCStreamDelegate {
             reason: "会議を録音中"
         )
         print("録音を開始しました。Ctrl+Cで停止します。録音中は画面を自動スリープさせません。")
+        reportRecordingStarted()
     }
 
     private func allowSleepAgain() {
