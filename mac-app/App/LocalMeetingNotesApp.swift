@@ -1,65 +1,107 @@
 import AppKit
+import Combine
+import MacSettingsUI
 import MeetingNotesCore
 import SwiftUI
 
 @main
 struct LocalMeetingNotesApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @StateObject private var model = AppModel.shared
 
+    /// 画面は AppDelegate が出す。ここは、入力欄のコピーや貼り付けに要る標準のメニューのために残す
     var body: some Scene {
-        MenuBarExtra {
-            PanelHost(model: model)
-        } label: {
-            MenuBarLabel(state: model.state, now: model.now)
-        }
-        .menuBarExtraStyle(.window)
-
-        Settings {
-            SettingsHost(model: model)
-        }
+        Settings { EmptyView() }
+            .commands {
+                CommandGroup(replacing: .appSettings) {
+                    Button("設定…") { delegate.openSettings() }
+                        .keyboardShortcut(",")
+                }
+            }
     }
 }
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let model = AppModel.shared
+    private var statusItem: NSStatusItem?
+    private var panel: MenuPanelController?
+    private lazy var settingsWindow = SettingsWindow(
+        title: "Local Meeting Notes の設定", size: NSSize(width: 480, height: 520), styleMask: [.titled, .closable]
+    ) { [model] in SettingsHost(model: model) }
+    private var labelUpdates: AnyCancellable?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        // ⌘ドラッグで動かした位置を、次の起動に引き継ぐ
+        item.autosaveName = "LocalMeetingNotes.status"
+        item.button?.target = self
+        item.button?.action = #selector(togglePanel(_:))
+        statusItem = item
+
+        panel = MenuPanelController(content: PanelHost(model: model) { [weak self] in self?.openSettings() })
+        labelUpdates = model.$state.combineLatest(model.$now).sink { [weak self] state, now in
+            guard let button = self?.statusItem?.button else { return }
+            MenuBarLabel(state: state, now: now).apply(to: button)
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        AppModel.shared.confirmQuit()
+        model.confirmQuit()
+    }
+
+    @objc private func togglePanel(_ sender: NSStatusBarButton) {
+        model.refresh()
+        panel?.toggle(from: sender)
+    }
+
+    func openSettings() {
+        panel?.close()
+        model.refresh()
+        settingsWindow.show()
     }
 }
 
-@MainActor
-struct MenuBarLabel: View {
-    let state: JobState
-    let now: Date
+/// メニューバーに出すアイコンと文字
+struct MenuBarLabel: Equatable {
+    var symbol: String?
+    var text = ""
 
-    var body: some View {
+    init(state: JobState, now: Date) {
         switch state {
         case .recording(let since):
-            HStack {
-                Image(systemName: "record.circle.fill")
-                Text(elapsedText(from: since, to: now))
-            }
+            symbol = "record.circle.fill"
+            text = elapsedText(from: since, to: now)
         case .transcribing(let percent?):
-            Text("\(percent)%")
+            text = "\(percent)%"
         case .preparing, .stopping, .transcribing, .summarizing:
-            Image(systemName: "hourglass")
+            symbol = "hourglass"
         case .failed:
-            Image(systemName: "exclamationmark.triangle")
+            symbol = "exclamationmark.triangle"
         case .idle, .done, .noSpeech:
-            Image(systemName: "waveform")
+            symbol = "waveform"
         }
+    }
+
+    @MainActor
+    func apply(to button: NSStatusBarButton) {
+        let image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        image?.isTemplate = true
+        button.image = image
+        button.imagePosition = text.isEmpty ? .imageOnly : (image == nil ? .noImage : .imageLeading)
+        button.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        button.title = text
+        button.toolTip = "Local Meeting Notes"
+        button.setAccessibilityLabel(text.isEmpty ? "Local Meeting Notes" : "Local Meeting Notes \(text)")
     }
 }
 
 @MainActor
 struct PanelHost: View {
     @ObservedObject var model: AppModel
-    @Environment(\.openSettings) private var openSettings
+    let openSettings: @MainActor () -> Void
 
     var body: some View {
         PanelView(snapshot: model.snapshot, input: $model.input, actions: actions)
-            .onAppear { model.refresh() }
     }
 
     private var actions: PanelActions {
@@ -74,10 +116,7 @@ struct PanelHost: View {
         actions.run = { model.run($0) }
         actions.openLog = { model.openLog() }
         actions.reset = { model.reset() }
-        actions.openSettings = {
-            openSettings()
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        actions.openSettings = openSettings
         actions.quit = { NSApp.terminate(nil) }
         return actions
     }

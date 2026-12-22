@@ -28,10 +28,7 @@ struct SettingsView: View {
                     SettingsRow(icon: "checkmark.circle", title: "Python と .env がそろっています")
                 } else {
                     ForEach(problems, id: \.self) { problem in
-                        Text(problem)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 14).padding(.vertical, 8)
+                        SettingsMessageRow(problem)
                     }
                 }
             }
