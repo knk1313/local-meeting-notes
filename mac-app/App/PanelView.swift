@@ -86,7 +86,7 @@ struct PanelView: View {
             if !snapshot.problems.isEmpty {
                 SettingsSection("準備が必要です") {
                     ForEach(snapshot.problems, id: \.self) { problem in
-                        message(problem)
+                        SettingsMessageRow(problem, lineLimit: 8)
                     }
                 }
             }
@@ -101,11 +101,11 @@ struct PanelView: View {
             .disabled(!snapshot.problems.isEmpty)
 
             SettingsSection {
-                field("会議名（任意）", text: $input.title)
+                SettingsTextFieldRow("会議名（任意）", text: $input.title)
                 SettingsDivider()
-                field("参加者（「、」区切り、任意）", text: $input.participants)
+                SettingsTextFieldRow("参加者（「、」区切り、任意）", text: $input.participants)
                 SettingsDivider()
-                field("タグ（任意）", text: $input.tags)
+                SettingsTextFieldRow("タグ（任意）", text: $input.tags)
                 SettingsDivider()
                 SettingsToggleRow("文字起こしのみ", isOn: $input.transcribeOnly)
             }
@@ -202,7 +202,7 @@ struct PanelView: View {
 
     private func noSpeech(_ text: String) -> some View {
         SettingsSection("発話なし") {
-            message(text)
+            SettingsMessageRow(text, lineLimit: 8)
             SettingsDivider()
             SettingsRow(title: "次の録音") {
                 Button("閉じる") { actions.reset() }.buttonStyle(.settings)
@@ -212,7 +212,7 @@ struct PanelView: View {
 
     private func failed(_ failure: JobFailure) -> some View {
         SettingsSection("失敗") {
-            message(failure.reason)
+            SettingsMessageRow(failure.reason, lineLimit: 8)
             if let audio = failure.artifacts.audio, let request = snapshot.request {
                 SettingsDivider()
                 SettingsRow(title: "録音") {
@@ -233,19 +233,5 @@ struct PanelView: View {
                 Button("閉じる") { actions.reset() }.buttonStyle(.settings)
             }
         }
-    }
-
-    private func message(_ text: String) -> some View {
-        Text(text)
-            .lineLimit(8)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 14).padding(.vertical, 8)
-    }
-
-    private func field(_ placeholder: String, text: Binding<String>) -> some View {
-        TextField(placeholder, text: text)
-            .textFieldStyle(.plain)
-            .padding(.horizontal, 14).padding(.vertical, 8)
     }
 }

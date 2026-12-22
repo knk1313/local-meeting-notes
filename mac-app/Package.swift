@@ -5,7 +5,7 @@ let package = Package(
     name: "LocalMeetingNotes",
     platforms: [.macOS("15.0")],
     dependencies: [
-        .package(url: "https://github.com/knk1313/mac-settings-ui", from: "0.1.1")
+        .package(url: "https://github.com/knk1313/mac-settings-ui", from: "0.2.0")
     ],
     targets: [
         .target(name: "MeetingNotesCore", path: "Core"),
