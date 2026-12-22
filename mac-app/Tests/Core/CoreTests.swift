@@ -54,8 +54,8 @@ final class EventLineReaderTests: XCTestCase {
 final class JobTrackerTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 0)
 
-    private func finished(_ request: JobRequest = JobRequest(kind: .record), _ events: [JobEvent],
-                          status: Int32, tail: String = "") -> JobState {
+    private func finished(_ events: [JobEvent], status: Int32, tail: String = "",
+                          request: JobRequest = JobRequest(kind: .record)) -> JobState {
         var tracker = JobTracker(request: request)
         events.forEach { tracker.apply($0, at: now) }
         tracker.finish(exitStatus: status, logTail: tail)
@@ -99,7 +99,7 @@ final class JobTrackerTests: XCTestCase {
     }
 
     func testKeepsTheSourceFileForRetry() {
-        XCTAssertEqual(finished(JobRequest(kind: .note("/t")), [.failed("x")], status: 1),
+        XCTAssertEqual(finished([.failed("x")], status: 1, request: JobRequest(kind: .note("/t"))),
                        .failed(JobFailure(reason: "x", artifacts: JobArtifacts(transcript: "/t"))))
     }
 }
