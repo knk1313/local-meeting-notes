@@ -28,3 +28,35 @@ jobs:
       - name: テスト
         # 実行する人の .env に左右されないことを確かめるため、キーは設定しない。
         run: python -m unittest discover -s tests -t tests
+
+  mac-app:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: mac-app
+    steps:
+      - uses: actions/checkout@v4
+      - name: ビルド
+        run: swift build
+      - name: テスト
+        run: swift test
+        env:
+          LMN_SCREENSHOT_DIR: ${{ runner.temp }}/screenshots
+      - name: .app を作る
+        run: ./build.sh
+      - name: Info.plist と署名を確かめる
+        run: |
+          app="build/Local Meeting Notes.app"
+          plutil -lint "$app/Contents/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :LMNProjectRoot' "$app/Contents/Info.plist")" = "$GITHUB_WORKSPACE"
+          codesign --verify --strict "$app"
+      - name: 録音ヘルパーをコンパイルする
+        run: swiftc ../backend/app/audio/native/macos_recorder.swift -framework AVFoundation -framework ScreenCaptureKit -o "$RUNNER_TEMP/macos_recorder"
+      - name: 画面の PNG を残す
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots
+          path: ${{ runner.temp }}/screenshots

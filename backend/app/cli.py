@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import sys
@@ -13,13 +14,14 @@ from threading import Event, Lock
 from dataclasses import dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Callable, NoReturn, Sequence
 
 from app.audio import AudioCaptureError, AudioRecorder, MacOsAudioRecorder
 from app.audio.compress import audio_duration_seconds, compress_for_transcription
 from app.audio.level import is_silent
 from app.audio.wav import WavInfo, read_info
 from app.audio.split import split_for_transcription
+from app.events import emit
 from app.llm import LlmError, MeetingAnalysis, MeetingAnalyzer, create_default_analyzer
 from app.output import (
     AUDIO_DIRNAME,
@@ -66,6 +68,8 @@ EXIT_SUCCESS = 0
 EXIT_FAILED = 1
 #: 発話を検出できず、会議ノートを生成しなかった。無音の録音は破棄し、文字起こしだけが空の録音は残す。
 EXIT_NO_SPEECH = 2
+#: 停止操作（SIGINT）で中断した。
+EXIT_INTERRUPTED = 130
 
 
 class NoSpeechError(SttError):
@@ -277,6 +281,7 @@ def run_pipeline(
     """
     _ensure_providers_configured(stt_provider, analyzer, transcribe_only=args.transcribe_only)
     notes_root = notes_dir or settings.notes_dir
+    emit("started", kind="audio", notes_dir=notes_root)
     audio_path = args.audio_path.expanduser()
     # 推測した日付は、料金のかかる文字起こしの前に知らせる。違えば止めて --date で指定し直せる。
     meeting_time = resolve_meeting_time(args, audio_path)
@@ -288,6 +293,7 @@ def run_pipeline(
         raise NoSpeechError(f"発話を検出できませんでした。会議ノートは作成しません: {audio_path}")
 
     print("文字起こし中...")
+    emit("transcribing")
     provider = stt_provider if stt_provider is not None else OpenAiSttProvider()
     transcript = format_transcript(_transcribe_audio(audio_path, provider, report_status=print))
     if not transcript:
@@ -299,6 +305,7 @@ def run_pipeline(
     files = reserve_meeting_files(metadata, notes_dir=notes_root, kinds=kinds)
     write_transcript(metadata, transcript, path=files.transcript)
     print(f"文字起こしを保存しました: {files.transcript}")
+    emit("transcript_saved", path=files.transcript)
 
     if args.transcribe_only:
         _report_transcribe_only(files.transcript, print)
@@ -321,6 +328,7 @@ def run_note(
     """
     _ensure_analyzer_configured(analyzer)
     notes_root = notes_dir or settings.notes_dir
+    emit("started", kind="note", notes_dir=notes_root)
     transcript_path = args.transcript_path.expanduser()
     transcript = transcript_path.read_text(encoding="utf-8").strip()
     if not transcript:
@@ -372,15 +380,27 @@ def run_record(
         if on_status is not None:
             on_status(message)
 
+    emit("started", kind="record", notes_dir=notes_root)
     report_status(f"保存先: {notes_root}")
     report_status("録音中... 停止すると文字起こしと会議ノートを生成します。")
-    exit_code = active_recorder.record(work_dir, settings.recording_block_seconds)
+    try:
+        exit_code = active_recorder.record(work_dir, settings.recording_block_seconds)
+    except KeyboardInterrupt:
+        if not recording_path.is_file():
+            _remove_directory(work_dir, notes_root, report_status)
+        raise
+    if active_recorder.interrupted and not recording_path.is_file():
+        # 録音が始まる前に止めた。失敗でも発話なしでもないため、何も知らせない。
+        _remove_directory(work_dir, notes_root, report_status)
+        return EXIT_INTERRUPTED
+    emit("recording_stopped")
 
     # 権限拒否や画面スリープによる中断は、録音ヘルパーのstderrにしか理由が出ない。
     reason = active_recorder.last_error or f"終了コード {exit_code}"
     if exit_code != EXIT_SUCCESS and not recording_path.is_file():
         _remove_directory(work_dir, notes_root, report_status)
         report_status(f"録音に失敗しました: {reason}")
+        emit("failed", message=f"録音に失敗しました: {reason}")
         return EXIT_FAILED
     if exit_code != EXIT_SUCCESS:
         # 理由は録音ヘルパーが既に表示しているため、画面には続きだけを出す。
@@ -390,6 +410,7 @@ def run_record(
     if not recording_path.is_file() or is_silent(recording_path):
         _remove_directory(work_dir, notes_root, report_status)
         report_status("発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
+        emit("no_speech", message="発話を検出できませんでした。会議ノートは作成せず、録音データは破棄しました。")
         return EXIT_NO_SPEECH
 
     kinds = (TRANSCRIPTS_DIRNAME, AUDIO_DIRNAME) if args.transcribe_only else KINDS
@@ -397,8 +418,10 @@ def run_record(
     recording_path.replace(files.audio)
     _remove_directory(work_dir, notes_root, report_status)
     report_status(f"録音を保存しました: {files.audio}")
+    emit("audio_saved", path=files.audio)
 
     report_status("文字起こし中...")
+    emit("transcribing")
     transcription_started = time.monotonic()
     provider = stt_provider if stt_provider is not None else OpenAiSttProvider()
 
@@ -411,16 +434,23 @@ def run_record(
     except SttError as exc:
         # 録音も、途中までの文字起こしも残す。どちらからでもやり直せる。
         report_status(_transcription_failure_message(exc, files.audio, files.transcript))
+        _emit_partial_transcript(files.transcript)
+        emit("failed", message=f"文字起こしに失敗しました: {exc}")
         return EXIT_FAILED
+    except BaseException:
+        _emit_partial_transcript(files.transcript)
+        raise
 
     transcript = format_transcript(segments)
     if not transcript:
         # 無音判定を通った録音なので、STT の取りこぼしでも空になりうる。録り直せない録音は消さない。
         _discard_transcript(files, notes_root, report_status)
         report_status(_empty_transcript_message(files.audio))
+        emit("no_speech", message="文字起こし結果が空でした。会議ノートは作成していません。")
         return EXIT_NO_SPEECH
 
     report_status(f"文字起こしを保存しました: {files.transcript}（所要 {_elapsed(transcription_started)}）")
+    emit("transcript_saved", path=files.transcript)
     if args.transcribe_only:
         _report_transcribe_only(files.transcript, report_status)
         return EXIT_SUCCESS
@@ -465,7 +495,9 @@ def _transcribe_audio(
         segments: list[Segment] = []
         # 1本が失敗したら、送り直しを待っている他の断片もやめさせる。待ち続けるとプロセスが終われない。
         cancelled = Event()
-        with ThreadPoolExecutor(max_workers=min(TRANSCRIPTION_WORKERS, len(parts))) as executor:
+        executor = ThreadPoolExecutor(max_workers=min(TRANSCRIPTION_WORKERS, len(parts)))
+        interrupted = False
+        try:
             futures = [
                 executor.submit(
                     _transcribe_with_retry,
@@ -488,10 +520,14 @@ def _transcribe_audio(
                     if on_part is not None:
                         on_part(part_segments)
                     segments.extend(part_segments)
-            except BaseException:
+            except BaseException as exc:
+                interrupted = isinstance(exc, KeyboardInterrupt)
                 cancelled.set()
                 executor.shutdown(wait=False, cancel_futures=True)
                 raise
+        finally:
+            # 停止操作のときは、送信中のAPIの応答を待たずに抜ける。
+            executor.shutdown(wait=not interrupted)
         return segments
 
 
@@ -569,6 +605,7 @@ class _TranscriptionProgress:
             self._report_status(
                 f"文字起こし中... {percent}% ({_format_seconds(done)} / {_format_seconds(self._total)})"
             )
+            emit("progress", percent=percent)
 
 
 def _audio_seconds(path: Path) -> float | None:
@@ -766,6 +803,7 @@ def _write_analysis_result(
     会議名が内容から決まったときは、文字起こしと録音もその名前へ移す。
     """
     report_status("要約・タスクを抽出中...")
+    emit("summarizing")
     started = time.monotonic()
     meeting_analyzer = analyzer if analyzer is not None else create_default_analyzer()
     analysis = meeting_analyzer.analyze(transcript)
@@ -779,13 +817,24 @@ def _write_analysis_result(
         aligned = align_meeting_files(files, metadata, notes_dir=notes_dir)
         if aligned != files:
             report_status(f"文字起こしと録音を会議名に合わせて移しました: {aligned.transcript}")
+            if aligned.audio.is_file():
+                emit("audio_saved", path=aligned.audio)
+            if aligned.transcript.is_file():
+                emit("transcript_saved", path=aligned.transcript)
         # 同じ文字起こしから作り直したときは、前の会議ノートを上書きせず連番を付ける。
         if not aligned.summary.exists():
             summary_path = aligned.summary
     output_path = write_meeting_note(metadata, analysis, notes_dir=notes_dir, path=summary_path)
 
     report_status(f"会議ノートを保存しました: {output_path}（要約の所要 {_elapsed(started)}）")
+    emit("note_saved", path=output_path)
     return output_path
+
+
+def _emit_partial_transcript(path: Path) -> None:
+    """途中までの文字起こしが残っていれば知らせる。"""
+    if path.is_file():
+        emit("transcript_saved", path=path)
 
 
 def _format_timestamp_range(start: float | None, end: float | None) -> str:
@@ -800,8 +849,22 @@ def _format_timestamp_range(start: float | None, end: float | None) -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     """CLIを実行する。"""
     arguments = list(sys.argv[1:] if argv is None else argv)
-    with prevent_idle_sleep():
-        return _dispatch(arguments)
+    try:
+        with prevent_idle_sleep():
+            return _dispatch(arguments)
+    except KeyboardInterrupt:
+        return EXIT_INTERRUPTED
+
+
+def run() -> NoReturn:
+    """CLIを実行し、終了コードでプロセスを終える。"""
+    code = main()
+    if code == EXIT_INTERRUPTED:
+        # 通常の終了は送信中の文字起こしスレッドを待つため、出力を書き切って直ちに終える。
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    raise SystemExit(code)
 
 
 def _dispatch(arguments: list[str]) -> int:
@@ -819,13 +882,15 @@ def _dispatch(arguments: list[str]) -> int:
     except NoSpeechError as exc:
         # 失敗ではなく、録音の経路と同じ「発話なし」の結果として伝える。
         print(exc)
+        emit("no_speech", message=str(exc))
         return EXIT_NO_SPEECH
     except (AudioCaptureError, SttError, LlmError, OSError, ValueError) as exc:
         # 想定済みの失敗は、traceback ではなく理由だけを表示する。
         print(f"エラー: {exc}", file=sys.stderr)
+        emit("failed", message=str(exc))
         return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run()
