@@ -89,6 +89,9 @@ public struct JobTracker: Sendable {
     public mutating func finish(exitStatus: Int32, logTail: String) {
         if exitStatus == 0 || artifacts.note != nil && exitStatus == 130 {
             state = .done(artifacts)
+        } else if let message = noSpeechMessage, request.kind == .record, artifacts.audio != nil {
+            // 無音なら録音は破棄される。録音が残っているのは文字起こしの取りこぼしなので、やり直せるようにする
+            state = .failed(JobFailure(reason: message, artifacts: artifacts))
         } else if let message = noSpeechMessage {
             state = .noSpeech(message.isEmpty ? "発話がありませんでした" : message)
         } else if exitStatus == 2 && hasEvents && failureMessage == nil {

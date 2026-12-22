@@ -98,6 +98,11 @@ final class JobTrackerTests: XCTestCase {
         XCTAssertEqual(finished([.noSpeech("無音")], status: 2), .noSpeech("無音"))
     }
 
+    func testOffersARetryWhenTheTranscriptIsEmptyButTheRecordingRemains() {
+        XCTAssertEqual(finished([.audioSaved("/a"), .transcribing, .noSpeech("空でした")], status: 2),
+                       .failed(JobFailure(reason: "空でした", artifacts: JobArtifacts(audio: "/a"))))
+    }
+
     func testKeepsTheSourceFileForRetry() {
         XCTAssertEqual(finished([.failed("x")], status: 1, request: JobRequest(kind: .note("/t"))),
                        .failed(JobFailure(reason: "x", artifacts: JobArtifacts(transcript: "/t"))))
