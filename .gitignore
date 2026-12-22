@@ -52,3 +52,7 @@ notes/*
 # --- Claude Code (個人ローカル設定 / MCP 認証情報) ---
 .claude/settings.local.json
 .claude/.credentials.json
+
+# --- macOS アプリ ---
+mac-app/.build/
+mac-app/build/
