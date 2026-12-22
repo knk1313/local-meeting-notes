@@ -78,7 +78,7 @@ struct MenuBarLabel: Equatable {
         case .failed:
             symbol = "exclamationmark.triangle"
         case .idle, .done, .noSpeech:
-            symbol = "waveform"
+            symbol = "text.bubble"
         }
     }
 
