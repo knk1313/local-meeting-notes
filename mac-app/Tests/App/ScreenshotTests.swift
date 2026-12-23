@@ -23,6 +23,7 @@ final class ScreenshotTests: XCTestCase {
             ("recording", .recording(since: now.addingTimeInterval(-754))),
             ("processing", .transcribing(percent: 40)),
             ("done", .done(artifacts)),
+            ("done-note", .done(JobArtifacts(note: "/notes/a.md"))),
             ("no-speech", .noSpeech("発話がありませんでした")),
             ("failed", .failed(JobFailure(reason: "クレジット残高が不足しています。", artifacts: artifacts))),
         ]

@@ -181,8 +181,7 @@ struct PanelView: View {
             SettingsDivider()
             if let path = artifacts.note ?? artifacts.transcript {
                 SettingsRow(title: artifacts.note == nil ? "文字起こし" : "会議ノート") {
-                    Button(artifacts.note == nil ? "開く" : "ノートを開く") { actions.openNote(path) }
-                        .buttonStyle(.settings)
+                    Button("開く") { actions.openNote(path) }.buttonStyle(.settings)
                     Button("Finderで表示") { actions.reveal(path) }.buttonStyle(.settings)
                 }
                 SettingsDivider()
