@@ -30,11 +30,12 @@ class Settings:
     @classmethod
     def from_environment(cls) -> "Settings":
         """現在の環境変数から設定を構築する。"""
-        notes_dir = Path(os.getenv("NOTES_DIR", "notes"))
+        # 値を空にした行は、書いていないのと同じに扱う。~ は .env の中では展開されないため、ここで展開する。
+        notes_dir = Path(os.getenv("NOTES_DIR") or "notes").expanduser()
         if not notes_dir.is_absolute():
             notes_dir = PROJECT_ROOT / notes_dir
 
-        block_seconds_text = os.getenv("RECORDING_BLOCK_SECONDS", "15")
+        block_seconds_text = os.getenv("RECORDING_BLOCK_SECONDS") or "15"
         try:
             recording_block_seconds = int(block_seconds_text)
         except ValueError as exc:
