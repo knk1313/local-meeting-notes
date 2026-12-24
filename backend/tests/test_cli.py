@@ -655,6 +655,34 @@ class CliTest(unittest.TestCase):
             # 理由は録音ヘルパーが表示済みなので、画面には続きだけを出す。
             self.assertIn("録音は途中で終了しましたが、取得できた0分00秒ぶんから会議ノートを作成します。", statuses)
 
+    def test_run_record_tells_where_the_recording_is_when_stopping_is_interrupted(self) -> None:
+        """停止を待つ間にもう一度止められたら、録音を残し、その場所と会議ノートを作る手立てを伝える。
+
+        録音は、会議の名前へ移す前の隠しディレクトリにあり、知らせないと見つけられない。
+        """
+
+        class TwiceInterruptedRecorder(FakeMeetingRecorder):
+            def record(self, output_dir: Path, block_seconds: int) -> int:
+                super().record(output_dir, block_seconds)
+                raise KeyboardInterrupt
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            statuses: list[str] = []
+            args = argparse.Namespace(title="中断テスト", participants=[], tags=[], transcribe_only=False)
+
+            with self.assertRaises(KeyboardInterrupt):
+                run_record(
+                    args,
+                    recorder=TwiceInterruptedRecorder(),
+                    stt_provider=FakeSttProvider(),
+                    analyzer=NeverCalledAnalyzer(),
+                    notes_dir=notes_dir,
+                    on_status=statuses.append,
+                )
+
+            self.assertIn(f"python -m app.cli {saved_file(notes_dir, 'audio')}", statuses[-1])
+
     def test_run_record_reports_recorder_failure_reason(self) -> None:
         """録音ヘルパーが失敗した場合は、終了コードではなく理由を伝える。"""
         exit_code, statuses, _ = self._run_record(FailingRecorder(), FakeSttProvider())
