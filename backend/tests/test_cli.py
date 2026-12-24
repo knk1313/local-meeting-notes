@@ -633,6 +633,48 @@ class CliTest(unittest.TestCase):
             self.assertIn(f"python -m app note {transcript_path}", statuses[-1])
             self.assertIn(f"python -m app.cli {audio_path}", statuses[-1])
 
+    def test_run_pipeline_keeps_transcript_of_finished_parts_on_failure(self) -> None:
+        """音声ファイルからの生成でも、途中で失敗したら、成功した断片の文字起こしを残して案内する。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            args = argparse.Namespace(
+                audio_path=Path("sample.m4a"), title="途中失敗テスト", participants=[], tags=[], transcribe_only=False
+            )
+
+            def split(path: Path, **_keywords: object) -> list[AudioPart]:
+                return [AudioPart(path=path, start_seconds=0.0), AudioPart(path=path, start_seconds=600.0)]
+
+            with (
+                patch("app.cli.split_for_transcription", side_effect=split),
+                patch("builtins.print") as printed,
+                self.assertRaisesRegex(SttError, "クレジット残高"),
+            ):
+                run_pipeline(
+                    args,
+                    stt_provider=SecondPartFailingSttProvider(),
+                    analyzer=NeverCalledAnalyzer(),
+                    notes_dir=notes_dir,
+                )
+
+            transcript_path = saved_file(notes_dir, "transcripts")
+            self.assertEqual(transcript_path.read_text(encoding="utf-8").splitlines(), ["[A] 0.00s–1.00s: 前半"])
+            self.assertIn(f"python -m app note {transcript_path}", printed.call_args_list[-1].args[0])
+
+    def test_run_pipeline_leaves_nothing_when_no_part_is_transcribed(self) -> None:
+        """1本も文字起こしできなかったとき、発話が無かったときは、空のディレクトリも残さない。"""
+        for provider, error in ((FailingSttProvider(), SttError), (SilentSttProvider(), NoSpeechError)):
+            with self.subTest(provider=type(provider).__name__), tempfile.TemporaryDirectory() as temporary_directory:
+                notes_dir = Path(temporary_directory) / "notes"
+                notes_dir.mkdir()
+                args = argparse.Namespace(
+                    audio_path=Path("sample.m4a"), title="失敗テスト", participants=[], tags=[], transcribe_only=False
+                )
+
+                with self.assertRaises(error):
+                    run_pipeline(args, stt_provider=provider, analyzer=NeverCalledAnalyzer(), notes_dir=notes_dir)
+
+                self.assertEqual(list(notes_dir.iterdir()), [])
+
     def test_run_record_writes_note_when_recording_is_interrupted(self) -> None:
         """録音が途中で切れても、取得できた音声から会議ノートを作る。"""
         with tempfile.TemporaryDirectory() as temporary_directory:

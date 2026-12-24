@@ -292,18 +292,36 @@ def run_pipeline(
     if is_silent(audio_path):
         raise NoSpeechError(f"発話を検出できませんでした。会議ノートは作成しません: {audio_path}")
 
-    print("文字起こし中...")
-    emit("transcribing")
-    provider = stt_provider if stt_provider is not None else OpenAiSttProvider()
-    transcript = format_transcript(_transcribe_audio(audio_path, provider, report_status=print))
-    if not transcript:
-        raise NoSpeechError("文字起こし結果が空でした。会議ノートは作成しません。")
-
-    # 要約に失敗しても文字起こしから作り直せるよう、先に保存する。
+    # 途中で失敗しても取得済みを失わないよう、保存先を先に決めて、断片ごとに書き足す。
     metadata = _metadata(args, meeting_time)
     kinds = (TRANSCRIPTS_DIRNAME,) if args.transcribe_only else (SUMMARIES_DIRNAME, TRANSCRIPTS_DIRNAME)
     files = reserve_meeting_files(metadata, notes_dir=notes_root, kinds=kinds)
-    write_transcript(metadata, transcript, path=files.transcript)
+
+    print("文字起こし中...")
+    emit("transcribing")
+    provider = stt_provider if stt_provider is not None else OpenAiSttProvider()
+    try:
+        segments = _transcribe_audio(
+            audio_path,
+            provider,
+            report_status=print,
+            on_part=lambda part: _append_transcript(files.transcript, part),
+        )
+    except BaseException:
+        if files.transcript.is_file():
+            print(_partial_transcript_message(files.transcript))
+            _emit_partial_transcript(files.transcript)
+        else:
+            _discard_transcript(files, notes_root, print)
+        raise
+
+    transcript = format_transcript(segments)
+    if not transcript:
+        _discard_transcript(files, notes_root, print)
+        raise NoSpeechError("文字起こし結果が空でした。会議ノートは作成しません。")
+    if not files.transcript.is_file():
+        # 書き足せなかったときは、ここで全文を書き、書けない理由を伝える。
+        write_transcript(metadata, transcript, path=files.transcript)
     print(f"文字起こしを保存しました: {files.transcript}")
     emit("transcript_saved", path=files.transcript)
 
@@ -689,12 +707,17 @@ def _transcription_failure_message(error: SttError, recording_path: Path, transc
     """文字起こしの失敗理由と、やり直す手立てをまとめて伝える。"""
     lines = [f"文字起こしに失敗しました: {error}"]
     if transcript_path.is_file():
-        lines.append(
-            f"途中までの文字起こしを保存しました: {transcript_path}\n"
-            f"`python -m app note {transcript_path}` で、そこまでの会議ノートを作れます。"
-        )
+        lines.append(_partial_transcript_message(transcript_path))
     lines.append(f"録音も残してあります。`python -m app.cli {recording_path}` で最初からやり直せます。")
     return "\n".join(lines)
+
+
+def _partial_transcript_message(transcript_path: Path) -> str:
+    """途中までの文字起こしの保存先と、そこから会議ノートを作る手立てを伝える。"""
+    return (
+        f"途中までの文字起こしを保存しました: {transcript_path}\n"
+        f"`python -m app note {transcript_path}` で、そこまでの会議ノートを作れます。"
+    )
 
 
 def _recording_work_dir(notes_dir: Path, meeting_time: MeetingTime, started_at: datetime) -> Path:
