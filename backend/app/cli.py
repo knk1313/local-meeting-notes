@@ -404,7 +404,13 @@ def run_record(
     try:
         exit_code = active_recorder.record(work_dir, settings.recording_block_seconds)
     except KeyboardInterrupt:
-        if not recording_path.is_file():
+        # 停止を待つ間にもう一度止められた。録り直せない録音は残し、隠しディレクトリの中なので場所を伝える。
+        if recording_path.is_file():
+            report_status(
+                f"録音は残してあります: {recording_path}\n"
+                f"`python -m app.cli {recording_path}` で会議ノートを作れます。"
+            )
+        else:
             _remove_directory(work_dir, notes_root, report_status)
         raise
     if active_recorder.interrupted and not recording_path.is_file():
