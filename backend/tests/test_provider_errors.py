@@ -13,7 +13,7 @@ from anthropic import AuthenticationError as AnthropicAuthenticationError
 from httpx2 import RemoteProtocolError
 from openai import APIConnectionError
 from openai import AuthenticationError as OpenAiAuthenticationError
-from openai import RateLimitError
+from openai import InternalServerError, RateLimitError
 
 from app.llm import LlmError
 from app.llm.anthropic import ClaudeMeetingAnalyzer
@@ -82,6 +82,16 @@ class OpenAiSttErrorTest(unittest.TestCase):
         client.audio.transcriptions.create.side_effect = APIConnectionError(request=MagicMock())
 
         with self.assertRaises(SttConnectionError):
+            OpenAiSttProvider(client=client).transcribe(self.audio_path)
+
+    def test_reports_server_error_as_retryable(self) -> None:
+        """OpenAI 側の一時的なエラー（5xx）は、待てば回復しうる失敗として、理由と一緒に伝える。"""
+        error = InternalServerError(
+            "overloaded", response=_response(503), body={"message": "The server is overloaded"}
+        )
+        client = MagicMock()
+        client.audio.transcriptions.create.side_effect = error
+        with self.assertRaisesRegex(SttConnectionError, "503.*The server is overloaded"):
             OpenAiSttProvider(client=client).transcribe(self.audio_path)
 
     def test_reports_connection_lost_while_streaming_as_retryable(self) -> None:
