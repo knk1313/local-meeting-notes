@@ -14,6 +14,10 @@ from app.settings import settings
 
 TEMPLATE_PATH = Path(__file__).resolve().parent / "templates" / "meeting_note.md"
 INVALID_FILENAME_CHARACTERS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+#: 保存したファイルの名前（拡張子を除く）。``YYYY-MM-DD-会議名`` の形にする。
+SAVED_STEM_PATTERN = re.compile(r"\d{4}-\d{2}-\d{2}-(.+)")
+#: 会議名が決まる前に付ける、日時だけの仮の会議名（同じ名前があったときの連番付きを含む）。
+PROVISIONAL_TITLE_PATTERN = re.compile(r"meeting-\d{8}(-\d{6})?(-\d+)?")
 PLACEHOLDER_PATTERN = re.compile(r"\{\{(\w+)\}\}")
 
 #: NOTES_DIR の下で、Claudeの要約（会議ノート）を置くディレクトリ名。
@@ -138,6 +142,22 @@ def files_for_transcript(path: Path, *, notes_dir: Path | None = None) -> Meetin
         transcript=resolved,
         audio=base / AUDIO_DIRNAME / month.name / f"{stem}{AUDIO_EXTENSION}",
     )
+
+
+def saved_title(path: Path, *, notes_dir: Path | None = None) -> str | None:
+    """NOTES_DIR に保存した文字起こしか録音の名前から、会議名を返す。
+
+    それ以外の場所のファイルと、日時だけの仮の名前なら ``None`` を返す。
+    """
+    base = notes_dir if notes_dir is not None else settings.notes_dir
+    resolved = path.resolve()
+    for kind, extension in ((TRANSCRIPTS_DIRNAME, TRANSCRIPT_EXTENSION), (AUDIO_DIRNAME, AUDIO_EXTENSION)):
+        if resolved.parent.parent != (base / kind).resolve() or not resolved.name.endswith(extension):
+            continue
+        match = SAVED_STEM_PATTERN.fullmatch(resolved.name.removesuffix(extension))
+        if match is not None and PROVISIONAL_TITLE_PATTERN.fullmatch(match.group(1)) is None:
+            return match.group(1)
+    return None
 
 
 def write_meeting_note(
