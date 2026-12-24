@@ -130,7 +130,9 @@ def _read_chunks(audio: BinaryIO, file_size: int) -> WavInfo | None:
             if sample_format is None:
                 return None
             offset = audio.tell()
-            # 録音が異常終了してヘッダのサイズが0のままでも、末尾まで使えるようにする。
-            return WavInfo(*sample_format, data_offset=offset, data_size=size if size > 0 else file_size - offset)
+            # 録音が異常終了してヘッダのサイズが0のままでも、標準出力へ書かれて最大値のままでも、
+            # 実際にある末尾までを使う。
+            available = file_size - offset
+            return WavInfo(*sample_format, data_offset=offset, data_size=min(size, available) if size > 0 else available)
         else:
             audio.seek(size + size % 2, 1)

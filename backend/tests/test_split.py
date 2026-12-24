@@ -36,6 +36,22 @@ class SplitTest(unittest.TestCase):
         parts = split_for_transcription(path, parts_dir=self.parts_dir, max_seconds=1, target_seconds=1)
         self.assertEqual([part.path for part in parts], [path])
 
+    def test_ignores_a_data_size_larger_than_the_file(self) -> None:
+        """ヘッダのサイズが実際より大きい音声は、ファイルにある分だけの長さとして扱う。
+
+        ``ffmpeg ... -f wav -`` のように標準出力へ書いたWAVは、サイズが 0xFFFFFFFF のままになる。
+        """
+        path = self.directory / "piped.wav"
+        write_float_wav(path, tone(seconds=1))
+        content = bytearray(path.read_bytes())
+        size_offset = content.index(b"data") + 4
+        content[size_offset : size_offset + 4] = struct.pack("<I", 0xFFFFFFFF)
+        path.write_bytes(content)
+
+        self.assertAlmostEqual(read_info(path).duration_seconds, 1.0, places=3)
+        parts = split_for_transcription(path, parts_dir=self.parts_dir, max_seconds=2, target_seconds=1)
+        self.assertEqual([part.path for part in parts], [path])
+
     def test_keeps_short_audio_as_is(self) -> None:
         """上限に収まる音声は分割せず、元のファイルをそのまま渡す。"""
         path = self.directory / "recording.wav"
