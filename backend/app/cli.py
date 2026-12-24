@@ -34,6 +34,7 @@ from app.output import (
     files_for_transcript,
     month_directory,
     reserve_meeting_files,
+    saved_title,
     write_meeting_note,
     write_transcript,
 )
@@ -216,6 +217,17 @@ def _report_meeting_time(meeting_time: MeetingTime, report_status: Callable[[str
         f"会議の日付を {meeting_time.date.isoformat()} としました（{meeting_time.source}から判断）。"
         "違う場合は --date YYYY-MM-DD で指定してください。"
     )
+
+
+def keep_saved_title(args: argparse.Namespace, source_path: Path) -> argparse.Namespace:
+    """NOTES_DIR に会議名を付けて保存したものから作り直すときは、``--title`` が無ければその会議名を使う。"""
+    if args.title:
+        return args
+    title = saved_title(source_path.expanduser(), notes_dir=settings.notes_dir)
+    if title is None:
+        return args
+    print(f"会議名は、保存したときの名前を使います: {title}（変えるときは --title で指定してください）")
+    return argparse.Namespace(**{**vars(args), "title": title})
 
 
 def ask_missing_meeting_info(
@@ -904,10 +916,11 @@ def _dispatch(arguments: list[str]) -> int:
             args = ask_missing_meeting_info(build_record_parser().parse_args(arguments[1:]))
             return run_record(args)
         if arguments[:1] == ["note"]:
-            run_note(ask_missing_meeting_info(build_note_parser().parse_args(arguments[1:])))
+            args = build_note_parser().parse_args(arguments[1:])
+            run_note(ask_missing_meeting_info(keep_saved_title(args, args.transcript_path)))
             return 0
-        args = ask_missing_meeting_info(build_parser().parse_args(arguments))
-        run_pipeline(args)
+        args = build_parser().parse_args(arguments)
+        run_pipeline(ask_missing_meeting_info(keep_saved_title(args, args.audio_path)))
     except NoSpeechError as exc:
         # 失敗ではなく、録音の経路と同じ「発話なし」の結果として伝える。
         print(exc)

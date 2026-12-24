@@ -911,6 +911,61 @@ class CliTest(unittest.TestCase):
             )
             self.assertEqual(note_path, notes_dir / "summaries" / "2026-09" / "2026-09-12-予算会議.md")
 
+    def _redo(self, notes_dir: Path, saved: Path, inferred: str | None, *options: str) -> list[str]:
+        """保存済みのファイルを1つ置き、それを渡したCLIを実行して、残ったファイルを返す。"""
+        saved.parent.mkdir(parents=True)
+        if saved.suffix == ".wav":
+            write_float_wav(saved, tone())
+        else:
+            saved.write_text("[A] 0.00s–1.00s: 発言\n", encoding="utf-8")
+        configured = replace(settings, notes_dir=notes_dir, openai_api_key="sk", anthropic_api_key="sk", claude_model="m")
+        command = [str(saved)] if saved.suffix == ".wav" else ["note", str(saved)]
+        with (
+            patch("app.cli.settings", configured),
+            patch("app.cli.OpenAiSttProvider", FakeSttProvider),
+            patch("app.cli.create_default_analyzer", lambda: FixedAnalyzer(title=inferred, participants=[])),
+            patch("sys.stdin.isatty", return_value=False),
+        ):
+            self.assertEqual(main([*command, *options]), 0)
+        return [str(path.relative_to(notes_dir)) for path in saved_files(notes_dir)]
+
+    def test_redo_keeps_the_saved_meeting_name(self) -> None:
+        """会議名を付けて保存したものから作り直すと、--title が無くてもその会議名のままにする。"""
+        for inferred in ("進捗の共有", None):
+            with self.subTest(inferred=inferred), tempfile.TemporaryDirectory() as temporary_directory:
+                notes_dir = Path(temporary_directory).resolve()
+                transcript = notes_dir / "transcripts" / "2026-09" / "2026-09-12-定例MTG.transcript.txt"
+                self.assertEqual(
+                    self._redo(notes_dir, transcript, inferred),
+                    ["summaries/2026-09/2026-09-12-定例MTG.md", "transcripts/2026-09/2026-09-12-定例MTG.transcript.txt"],
+                )
+            with self.subTest(inferred=inferred, kind="audio"), tempfile.TemporaryDirectory() as temporary_directory:
+                notes_dir = Path(temporary_directory).resolve()
+                audio = notes_dir / "audio" / "2026-09" / "2026-09-12-定例MTG.wav"
+                self.assertEqual(
+                    self._redo(notes_dir, audio, inferred),
+                    [
+                        "audio/2026-09/2026-09-12-定例MTG.wav",
+                        "summaries/2026-09/2026-09-12-定例MTG.md",
+                        "transcripts/2026-09/2026-09-12-定例MTG.transcript.txt",
+                    ],
+                )
+
+    def test_redo_uses_the_given_or_inferred_name_when_it_should(self) -> None:
+        """--title の指定は保存済みの会議名より優先する。日時だけの仮の名前は、推定した会議名に替える。"""
+        for stem, options, expected in (
+            ("2026-09-12-定例MTG", ("--title", "新しい名前"), "2026-09-12-新しい名前"),
+            ("2026-09-12-meeting-20260912-103000", (), "2026-09-12-進捗の共有"),
+            ("2026-09-12-meeting-20260912", (), "2026-09-12-進捗の共有"),
+        ):
+            with self.subTest(stem=stem), tempfile.TemporaryDirectory() as temporary_directory:
+                notes_dir = Path(temporary_directory).resolve()
+                transcript = notes_dir / "transcripts" / "2026-09" / f"{stem}.transcript.txt"
+                self.assertEqual(
+                    self._redo(notes_dir, transcript, "進捗の共有", *options),
+                    [f"summaries/2026-09/{expected}.md", f"transcripts/2026-09/{expected}.transcript.txt"],
+                )
+
     def test_run_note_does_not_overwrite_previous_note(self) -> None:
         """同じ文字起こしから作り直しても、前の会議ノートは上書きせず連番を付ける。"""
         with tempfile.TemporaryDirectory() as temporary_directory:

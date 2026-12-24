@@ -12,6 +12,7 @@ from app.output.markdown import (
     month_directory,
     render_meeting_note,
     reserve_meeting_files,
+    saved_title,
     write_meeting_note,
     write_transcript,
 )
@@ -28,6 +29,7 @@ __all__ = [
     "month_directory",
     "render_meeting_note",
     "reserve_meeting_files",
+    "saved_title",
     "write_meeting_note",
     "write_transcript",
 ]

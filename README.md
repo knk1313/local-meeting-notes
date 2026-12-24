@@ -75,10 +75,10 @@ python -m app.cli ~/Downloads/meeting.m4a --title "定例MTG"
 python -m app note ../notes/transcripts/2026-09/2026-09-12-定例MTG.transcript.txt
 ```
 
-文字起こしからやり直すなら、録音ファイルをそのまま渡す。
+文字起こしからやり直すなら、録音ファイルをそのまま渡す。`--title` を付けなければ、どちらも保存したときの会議名のままにする（`meeting-YYYYMMDD-HHMMSS` のような仮の名前なら、内容から推定する）。
 
 ```sh
-python -m app.cli ../notes/audio/2026-09/2026-09-12-定例MTG.wav --title "定例MTG"
+python -m app.cli ../notes/audio/2026-09/2026-09-12-定例MTG.wav
 ```
 
 ## メニューバーアプリ
