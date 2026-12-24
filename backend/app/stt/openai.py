@@ -13,7 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from httpx2 import TransportError
-from openai import APIConnectionError, AuthenticationError, OpenAI, OpenAIError, RateLimitError
+from openai import (
+    APIConnectionError,
+    AuthenticationError,
+    InternalServerError,
+    OpenAI,
+    OpenAIError,
+    RateLimitError,
+)
 
 from app.stt.base import ProgressCallback, Segment, SttConnectionError, SttError, SttProvider
 
@@ -96,6 +103,11 @@ class OpenAiSttProvider(SttProvider):
             # 応答の受信中に通信が切れると、SDKの例外に包まれず HTTP クライアントの例外のまま届く。
             # httpx2 は openai 3.x が使う HTTP クライアント（requirements.txt でメジャーを固定）。
             raise SttConnectionError(f"OpenAI との通信が切れました: {exc or type(exc).__name__}") from exc
+        except InternalServerError as exc:
+            # SDK も送り直すが、2秒ほどで諦める。混雑や障害は数分続くことがあるため、呼び出し元でも待って送り直す。
+            raise SttConnectionError(
+                f"OpenAI のサーバーがエラーを返しました（{exc.status_code}）: {_error_message(exc)}"
+            ) from exc
         except AuthenticationError as exc:
             raise SttError(
                 "OpenAI APIキーが拒否されました。.env の OPENAI_API_KEY を確認してください。"
