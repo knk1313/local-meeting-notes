@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from app.cli import (
     EXIT_FAILED,
+    _append_transcript,
     _transcribe_audio,
     EXIT_NO_SPEECH,
     RECORDING_FILENAME,
@@ -659,6 +660,77 @@ class CliTest(unittest.TestCase):
             transcript_path = saved_file(notes_dir, "transcripts")
             self.assertEqual(transcript_path.read_text(encoding="utf-8").splitlines(), ["[A] 0.00s–1.00s: 前半"])
             self.assertIn(f"python -m app note {transcript_path}", printed.call_args_list[-1].args[0])
+
+    def test_rewrites_the_transcript_when_a_part_could_not_be_appended(self) -> None:
+        """断片の書き足しに一度失敗しても、最後に全文を書き直し、抜けたまま「保存しました」と言わない。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            args = argparse.Namespace(title="書き足し失敗", participants=[], tags=[], transcribe_only=True)
+
+            def split(path: Path, **_keywords: object) -> list[AudioPart]:
+                return [AudioPart(path=path, start_seconds=0.0), AudioPart(path=path, start_seconds=600.0)]
+
+            written: list[Path] = []
+
+            def append_only_the_first_part(path: Path, segments: list[Segment]) -> None:
+                if not written:
+                    _append_transcript(path, segments)
+                written.append(path)
+
+            with (
+                patch("app.cli.split_for_transcription", side_effect=split),
+                patch("app.cli._append_transcript", side_effect=append_only_the_first_part),
+            ):
+                exit_code = run_record(
+                    args, recorder=FakeMeetingRecorder(), stt_provider=FakeSttProvider(), notes_dir=notes_dir
+                )
+
+            self.assertEqual(exit_code, 0)
+            lines = saved_file(notes_dir, "transcripts").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 4)
+            self.assertEqual(lines[2], "[A] 600.00s–601.25s: 次回までに資料を作成します。")
+
+    def test_reports_a_transcript_that_could_not_be_saved(self) -> None:
+        """文字起こしを1行も保存できなければ、成功と言わず、理由と、残した録音からのやり直し方を伝える。"""
+
+        class BlockingSttProvider(FakeSttProvider):
+            """文字起こしの間に、文字起こしの保存先へ書けなくなる状態を作る。"""
+
+            def transcribe(self, path: Path, *, on_progress: ProgressCallback | None = None) -> list[Segment]:
+                (month,) = (notes_dir / "transcripts").iterdir()
+                month.rmdir()
+                month.write_text("", encoding="utf-8")
+                return super().transcribe(path)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            statuses: list[str] = []
+            args = argparse.Namespace(title="保存失敗", participants=[], tags=[], transcribe_only=True)
+
+            exit_code = run_record(
+                args,
+                recorder=FakeMeetingRecorder(),
+                stt_provider=BlockingSttProvider(),
+                notes_dir=notes_dir,
+                on_status=statuses.append,
+            )
+
+            self.assertEqual(exit_code, EXIT_FAILED)
+            self.assertIn("文字起こしを保存できませんでした", statuses[-1])
+            self.assertIn(f"python -m app.cli {saved_file(notes_dir, 'audio')}", statuses[-1])
+            self.assertFalse([status for status in statuses if status.startswith("文字起こしを保存しました")])
+
+    def test_does_not_leave_an_empty_transcript_when_the_disk_is_full(self) -> None:
+        """空き容量が無くて1行も書けなかったとき、空のファイルを途中までの文字起こしとして残さない。"""
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "2026-09-12-定例.transcript.txt"
+            path.touch()
+            segments = [Segment(speaker="A", start=0.0, end=1.0, text="発言")]
+
+            with patch.object(Path, "open", side_effect=OSError(28, "No space left on device")):
+                _append_transcript(path, segments)
+
+            self.assertFalse(path.exists())
 
     def test_run_pipeline_leaves_nothing_when_no_part_is_transcribed(self) -> None:
         """1本も文字起こしできなかったとき、発話が無かったときは、空のディレクトリも残さない。"""
