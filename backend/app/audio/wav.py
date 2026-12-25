@@ -12,6 +12,11 @@ from typing import BinaryIO
 
 PCM_INTEGER_FORMAT = 1
 PCM_FLOAT_FORMAT = 3
+#: 24bitや96kHz、3チャンネル以上などのWAVで使われる拡張形式。本当の形式は、fmtの後ろにあるGUIDに書かれる。
+EXTENSIBLE_FORMAT = 0xFFFE
+#: 拡張形式のGUIDの位置と、形式の番号に続く、どの形式でも同じ部分。
+SUBFORMAT_OFFSET = 24
+SUBFORMAT_GUID_TAIL = bytes.fromhex("000000001000800000aa00389b71")
 RIFF_HEADER_SIZE = 12
 CHUNK_HEADER_SIZE = 8
 
@@ -125,7 +130,7 @@ def _read_chunks(audio: BinaryIO, file_size: int) -> WavInfo | None:
             if channels <= 0 or sample_rate <= 0 or bits <= 0:
                 # 0除算で落ちるより、読めない音声として扱う方が扱いやすい。
                 return None
-            sample_format = (format_tag, channels, sample_rate, bits)
+            sample_format = (_actual_format_tag(format_tag, body), channels, sample_rate, bits)
         elif identifier == b"data":
             if sample_format is None:
                 return None
@@ -136,3 +141,14 @@ def _read_chunks(audio: BinaryIO, file_size: int) -> WavInfo | None:
             return WavInfo(*sample_format, data_offset=offset, data_size=min(size, available) if size > 0 else available)
         else:
             audio.seek(size + size % 2, 1)
+
+
+def _actual_format_tag(format_tag: int, body: bytes) -> int:
+    """拡張形式なら、GUIDに書かれた本当の形式の番号を返す。
+
+    切り出したWAVのヘッダには拡張部分を書かないため、番号を拡張形式のままにすると、
+    何の形式か分からない読めないファイルになる。
+    """
+    if format_tag != EXTENSIBLE_FORMAT or body[SUBFORMAT_OFFSET + 2 : SUBFORMAT_OFFSET + 16] != SUBFORMAT_GUID_TAIL:
+        return format_tag
+    return struct.unpack_from("<H", body, SUBFORMAT_OFFSET)[0]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 
 import struct
@@ -91,6 +92,27 @@ class SplitTest(unittest.TestCase):
             info = read_info(part.path)
             self.assertEqual(info.channels, 2)
             self.assertEqual(info.data_size % info.bytes_per_frame, 0)
+
+    def test_splits_an_extensible_wav_into_readable_parts(self) -> None:
+        """24bitや96kHzのWAVに多い拡張形式でも、分けた断片が単体で読めるWAVになり、中身も欠けない。"""
+        path = self.directory / "ic-recorder.wav"
+        pcm = bytes(range(1, 241)) * 600  # 24bitステレオ 48kHz で0.5秒分
+        guid = struct.pack("<H", 1) + bytes.fromhex("000000001000800000aa00389b71")
+        body = struct.pack("<HHIIHHHHI", 0xFFFE, 2, 48_000, 48_000 * 6, 6, 24, 22, 24, 3) + guid
+        chunks = b"fmt " + struct.pack("<I", len(body)) + body + b"data" + struct.pack("<I", len(pcm)) + pcm
+        path.write_bytes(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"WAVE" + chunks)
+
+        parts = split_for_transcription(
+            path, parts_dir=self.parts_dir, max_seconds=0.4, target_seconds=0.3, search_seconds=0.05
+        )
+
+        self.assertGreater(len(parts), 1)
+        restored = b""
+        for part in parts:
+            with wave.open(str(part.path), "rb") as audio:
+                self.assertEqual((audio.getnchannels(), audio.getsampwidth(), audio.getframerate()), (2, 3, 48_000))
+                restored += audio.readframes(audio.getnframes())
+        self.assertEqual(restored, pcm)
 
     def test_cuts_at_the_quietest_position(self) -> None:
         """発話の途中で切らないよう、区切りは周辺で最も静かな位置に置く。"""
