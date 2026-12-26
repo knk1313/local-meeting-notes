@@ -119,8 +119,9 @@ class OpenAiSttProvider(SttProvider):
                     "OpenAIのクレジット残高が不足しています。"
                     "https://platform.openai.com/settings/organization/billing で確認してください。"
                 ) from exc
-            raise SttError(
-                "OpenAI APIのレート制限に達しました。しばらく待ってから再実行してください。"
+            # 断片を並行して送るため、長い会議では1分あたりの上限に当たりうる。上限は時間で戻るので、待って送り直す。
+            raise SttConnectionError(
+                f"OpenAI APIのレート制限に達しました: {_error_message(exc)}"
             ) from exc
         except OpenAIError as exc:
             # 理由が分からないと対処できないため、APIの説明をそのまま伝える。

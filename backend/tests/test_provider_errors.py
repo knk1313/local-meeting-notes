@@ -63,11 +63,29 @@ class OpenAiSttErrorTest(unittest.TestCase):
 
         self.assertIn("クレジット残高が不足しています", self._transcribe_raising(error))
 
-    def test_reports_rate_limit(self) -> None:
-        """一時的なレート制限は、待てば回復するものとして伝える。"""
-        error = RateLimitError("slow down", response=_response(429), body={"error": {"code": "rate_limit_exceeded"}})
+    def test_reports_rate_limit_as_retryable(self) -> None:
+        """一時的なレート制限は、待てば回復しうる失敗として、理由と一緒に伝える。"""
+        error = RateLimitError(
+            "slow down",
+            response=_response(429),
+            body={"error": {"code": "rate_limit_exceeded", "message": "Rate limit reached. Try again in 20s."}},
+        )
+        client = MagicMock()
+        client.audio.transcriptions.create.side_effect = error
 
-        self.assertIn("レート制限", self._transcribe_raising(error))
+        with self.assertRaisesRegex(SttConnectionError, "レート制限.*Try again in 20s"):
+            OpenAiSttProvider(client=client).transcribe(self.audio_path)
+
+    def test_does_not_resend_when_the_credit_runs_out(self) -> None:
+        """残高不足も同じ429で返るが、待っても戻らないため、送り直す失敗にはしない。"""
+        error = RateLimitError("quota", response=_response(429), body={"error": {"code": "insufficient_quota"}})
+        client = MagicMock()
+        client.audio.transcriptions.create.side_effect = error
+
+        with self.assertRaises(SttError) as raised:
+            OpenAiSttProvider(client=client).transcribe(self.audio_path)
+
+        self.assertNotIsInstance(raised.exception, SttConnectionError)
 
     def test_reports_invalid_api_key(self) -> None:
         """キーが拒否された場合は、設定を見直す案内を出す。"""
