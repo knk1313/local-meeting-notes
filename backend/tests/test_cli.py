@@ -725,6 +725,42 @@ class CliTest(unittest.TestCase):
 
             self.assertIn(f"python -m app.cli {saved_file(notes_dir, 'audio')}", statuses[-1])
 
+    def test_run_record_tells_where_the_recording_is_when_it_cannot_be_moved(self) -> None:
+        """停止後に保存先を用意できなくても、録音は消さず、隠しディレクトリの中の場所とやり直し方を伝える。"""
+
+        class BlockingRecorder(FakeMeetingRecorder):
+            """録音の間に、文字起こしの保存先を作れなくなる状態を作る。"""
+
+            def record(self, output_dir: Path, block_seconds: int) -> int:
+                (notes_dir / "transcripts").write_text("", encoding="utf-8")
+                return super().record(output_dir, block_seconds)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            notes_dir = Path(temporary_directory) / "notes"
+            notes_dir.mkdir()
+            events_path = Path(temporary_directory) / "events.jsonl"
+            statuses: list[str] = []
+            args = argparse.Namespace(title="保存失敗", participants=[], tags=[], transcribe_only=False)
+
+            with patch.dict(os.environ, {"LMN_EVENTS_PATH": str(events_path)}):
+                exit_code = run_record(
+                    args,
+                    recorder=BlockingRecorder(),
+                    stt_provider=FailingSttProvider(),
+                    analyzer=NeverCalledAnalyzer(),
+                    notes_dir=notes_dir,
+                    on_status=statuses.append,
+                )
+
+            self.assertEqual(exit_code, EXIT_FAILED)
+            recording_path = saved_file(notes_dir, "audio")
+            self.assertEqual(recording_path.name, RECORDING_FILENAME)
+            self.assertIn("録音を保存先へ移せませんでした", statuses[-1])
+            self.assertIn(f"python -m app.cli {recording_path}", statuses[-1])
+            # アプリは、このイベントの場所を使って「録音からやり直す」を出す。
+            events = events_path.read_text(encoding="utf-8")
+            self.assertIn(str(recording_path), events)
+
     def test_run_record_reports_recorder_failure_reason(self) -> None:
         """録音ヘルパーが失敗した場合は、終了コードではなく理由を伝える。"""
         exit_code, statuses, _ = self._run_record(FailingRecorder(), FakeSttProvider())

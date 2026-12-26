@@ -418,10 +418,7 @@ def run_record(
     except KeyboardInterrupt:
         # 停止を待つ間にもう一度止められた。録り直せない録音は残し、隠しディレクトリの中なので場所を伝える。
         if recording_path.is_file():
-            report_status(
-                f"録音は残してあります: {recording_path}\n"
-                f"`python -m app.cli {recording_path}` で会議ノートを作れます。"
-            )
+            report_status(_kept_recording_message(recording_path))
         else:
             _remove_directory(work_dir, notes_root, report_status)
         raise
@@ -450,8 +447,16 @@ def run_record(
         return EXIT_NO_SPEECH
 
     kinds = (TRANSCRIPTS_DIRNAME, AUDIO_DIRNAME) if args.transcribe_only else KINDS
-    files = reserve_meeting_files(_metadata(args, meeting_time), notes_dir=notes_root, kinds=kinds)
-    recording_path.replace(files.audio)
+    try:
+        files = reserve_meeting_files(_metadata(args, meeting_time), notes_dir=notes_root, kinds=kinds)
+        recording_path.replace(files.audio)
+    except OSError as exc:
+        # 録り直せない録音は、隠しディレクトリの中に残っている。場所を伝え、アプリからもやり直せるようにする。
+        message = f"録音を保存先へ移せませんでした: {exc}"
+        report_status(f"{message}\n{_kept_recording_message(recording_path)}")
+        emit("audio_saved", path=recording_path)
+        emit("failed", message=message)
+        return EXIT_FAILED
     _remove_directory(work_dir, notes_root, report_status)
     report_status(f"録音を保存しました: {files.audio}")
     emit("audio_saved", path=files.audio)
@@ -735,6 +740,14 @@ def _partial_transcript_message(transcript_path: Path) -> str:
     return (
         f"途中までの文字起こしを保存しました: {transcript_path}\n"
         f"`python -m app note {transcript_path}` で、そこまでの会議ノートを作れます。"
+    )
+
+
+def _kept_recording_message(recording_path: Path) -> str:
+    """作業用ディレクトリに残した録音の場所と、そこから会議ノートを作る手立てを伝える。"""
+    return (
+        f"録音は残してあります: {recording_path}\n"
+        f"`python -m app.cli {recording_path}` で会議ノートを作れます。"
     )
 
 
