@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from threading import Event, Lock
 from dataclasses import dataclass, replace
 from datetime import date, datetime
@@ -319,6 +320,9 @@ def run_pipeline(
             report_status=print,
             on_part=lambda part: _append_transcript(files.transcript, part),
         )
+        transcript = format_transcript(segments)
+        if transcript:
+            _complete_transcript(metadata, transcript, files.transcript)
     except BaseException:
         if files.transcript.is_file():
             print(_partial_transcript_message(files.transcript))
@@ -327,13 +331,9 @@ def run_pipeline(
             _discard_transcript(files, notes_root, print)
         raise
 
-    transcript = format_transcript(segments)
     if not transcript:
         _discard_transcript(files, notes_root, print)
         raise NoSpeechError("文字起こし結果が空でした。会議ノートは作成しません。")
-    if not files.transcript.is_file():
-        # 書き足せなかったときは、ここで全文を書き、書けない理由を伝える。
-        write_transcript(metadata, transcript, path=files.transcript)
     print(f"文字起こしを保存しました: {files.transcript}")
     emit("transcript_saved", path=files.transcript)
 
@@ -472,6 +472,9 @@ def run_record(
 
     try:
         segments = _transcribe_audio(files.audio, provider, report_status=report_status, on_part=keep_segments)
+        transcript = format_transcript(segments)
+        if transcript:
+            _complete_transcript(_metadata(args, meeting_time), transcript, files.transcript)
     except SttError as exc:
         # 録音も、途中までの文字起こしも残す。どちらからでもやり直せる。
         report_status(_transcription_failure_message(exc, files.audio, files.transcript))
@@ -482,7 +485,6 @@ def run_record(
         _emit_partial_transcript(files.transcript)
         raise
 
-    transcript = format_transcript(segments)
     if not transcript:
         # 無音判定を通った録音なので、STT の取りこぼしでも空になりうる。録り直せない録音は消さない。
         _discard_transcript(files, notes_root, report_status)
@@ -723,7 +725,29 @@ def _append_transcript(path: Path, segments: list[Segment]) -> None:
         with path.open("a", encoding="utf-8") as transcript_file:
             transcript_file.write(f"{lines}\n")
     except OSError:
-        return
+        # 1行も書けなかった空のファイルを、途中までの文字起こしとして案内しない。
+        with suppress(OSError):
+            if path.stat().st_size == 0:
+                path.unlink()
+
+
+def _complete_transcript(metadata: MeetingMetadata, transcript: str, path: Path) -> None:
+    """断片ごとの書き足しに漏れがあれば、全文を書き直す。書けなければ、保存できた扱いにせず理由を伝える。"""
+    try:
+        if path.read_text(encoding="utf-8") == f"{transcript}\n":
+            return
+    except (OSError, UnicodeDecodeError):
+        pass
+    # 途中まで書けたファイルを失わないよう、別の名前で書き終えてから置き換える。
+    whole = path.with_name(f".{path.name}.tmp")
+    try:
+        whole.unlink(missing_ok=True)
+        write_transcript(metadata, transcript, path=whole)
+        whole.replace(path)
+    except OSError as exc:
+        with suppress(OSError):
+            whole.unlink()
+        raise SttError(f"文字起こしを保存できませんでした: {exc}") from exc
 
 
 def _transcription_failure_message(error: SttError, recording_path: Path, transcript_path: Path) -> str:
