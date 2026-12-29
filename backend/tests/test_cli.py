@@ -32,7 +32,7 @@ from app.cli import (
 )
 from app.audio import AudioRecorder
 from app.audio.split import AudioPart
-from app.llm import LlmError, MeetingAnalysis, Task
+from app.llm import LlmConnectionError, LlmError, MeetingAnalysis, Task
 from app.settings import settings
 from app.stt import ProgressCallback, Segment, SttConnectionError, SttError, SttProvider
 from wav_fixtures import silence, tone, write_float_wav
@@ -79,6 +79,22 @@ class FakeAnalyzer:
             open_questions=[],
             tasks=[Task(title="資料を作成する", assignee="A", due_date="次回会議")],
         )
+
+
+class DisconnectingAnalyzer(FakeAnalyzer):
+    """最初の数回だけ失敗するテスト用分析器。"""
+
+    def __init__(self, failures: int, error: LlmError | None = None) -> None:
+        super().__init__()
+        self.failures = failures
+        self.error = error if error is not None else LlmConnectionError("Claude との通信が切れました")
+
+    def analyze(self, transcript: str) -> MeetingAnalysis:
+        """``failures`` 回までは失敗し、それ以降は成功する。"""
+        analysis = super().analyze(transcript)
+        if len(self.transcripts) <= self.failures:
+            raise self.error
+        return analysis
 
 
 class FixedAnalyzer:
@@ -901,6 +917,31 @@ class CliTest(unittest.TestCase):
         self.assertEqual(exit_code, EXIT_FAILED)
         self.assertEqual(provider.calls, 1)
 
+    @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
+    def test_resends_the_summary_after_connection_is_lost(self) -> None:
+        """要約の間に通信が切れても、送り直して会議ノートを完成させる。"""
+        analyzer = DisconnectingAnalyzer(failures=2)
+
+        exit_code, statuses, notes_dir = self._run_record(FakeMeetingRecorder(), FakeSttProvider(), analyzer)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(len(analyzer.transcripts), 3)
+        self.assertTrue(any("Claude との通信が切れました" in status and "後に送り直します" in status for status in statuses))
+        self.assertTrue(saved_file(notes_dir, "summaries").is_file())
+
+    @patch("app.cli.RETRY_DELAYS_SECONDS", (0, 0))
+    def test_gives_up_the_summary_when_waiting_does_not_help(self) -> None:
+        """通信が戻らなければ決めた回数で止め、待っても直らない失敗は送り直さない。"""
+        for error, calls, message in (
+            (LlmConnectionError("Claude との通信が切れました"), 3, "2回送り直しましたが"),
+            (LlmError("Anthropicのクレジット残高が不足しています"), 1, "残高が不足"),
+        ):
+            with self.subTest(message=message):
+                analyzer = DisconnectingAnalyzer(failures=10, error=error)
+                with self.assertRaisesRegex(LlmError, message):
+                    self._run_record(FakeMeetingRecorder(), FakeSttProvider(), analyzer)
+                self.assertEqual(len(analyzer.transcripts), calls)
+
     @patch("app.cli.RETRY_DELAYS_SECONDS", (60,))
     def test_stops_waiting_to_resend_when_another_part_fails(self) -> None:
         """他の断片が失敗したら、送り直しの待ちをやめてすぐに終わる。"""
@@ -944,7 +985,9 @@ class CliTest(unittest.TestCase):
         self.assertEqual(saved_files(notes_dir, "summaries"), [])
         self.assertEqual(saved_files(notes_dir), [audio_path])
 
-    def _run_record(self, recorder: AudioRecorder, provider: SttProvider) -> tuple[int, list[str], Path]:
+    def _run_record(
+        self, recorder: AudioRecorder, provider: SttProvider, analyzer: FakeAnalyzer | None = None
+    ) -> tuple[int, list[str], Path]:
         """ノートの保存先を一時領域に向けて録音処理を実行する。"""
         temporary_directory = tempfile.TemporaryDirectory()
         self.addCleanup(temporary_directory.cleanup)
@@ -956,7 +999,7 @@ class CliTest(unittest.TestCase):
             args,
             recorder=recorder,
             stt_provider=provider,
-            analyzer=FakeAnalyzer(),
+            analyzer=analyzer if analyzer is not None else FakeAnalyzer(),
             notes_dir=notes_dir,
             on_status=statuses.append,
         )

@@ -7,9 +7,16 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from anthropic import APIError, Anthropic, AuthenticationError
+from anthropic import (
+    APIConnectionError,
+    APIError,
+    Anthropic,
+    AuthenticationError,
+    InternalServerError,
+    RateLimitError,
+)
 
-from app.llm.base import LlmError, MeetingAnalysis, MeetingAnalyzer, Task
+from app.llm.base import LlmConnectionError, LlmError, MeetingAnalysis, MeetingAnalyzer, Task
 from app.settings import settings
 
 
@@ -112,6 +119,15 @@ class ClaudeMeetingAnalyzer(MeetingAnalyzer):
                     "format": {"type": "json_schema", "schema": MEETING_ANALYSIS_SCHEMA}
                 },
             )
+        # 次の3つは SDK も送り直すが、数秒で諦める。スリープから戻った直後や混雑には足りないため、呼び出し元でも待って送り直す。
+        except APIConnectionError as exc:
+            raise LlmConnectionError(f"Claude との通信が切れました: {_error_message(exc)}") from exc
+        except InternalServerError as exc:
+            raise LlmConnectionError(
+                f"Claude のサーバーがエラーを返しました（{exc.status_code}）: {_error_message(exc)}"
+            ) from exc
+        except RateLimitError as exc:
+            raise LlmConnectionError(f"Claude APIのレート制限に達しました: {_error_message(exc)}") from exc
         except AuthenticationError as exc:
             raise LlmError(
                 "Anthropic APIキーが拒否されました。.env の ANTHROPIC_API_KEY を確認してください。"

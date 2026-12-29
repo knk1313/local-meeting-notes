@@ -23,7 +23,7 @@ from app.audio.level import is_silent
 from app.audio.wav import WavInfo, read_info
 from app.audio.split import split_for_transcription
 from app.events import emit
-from app.llm import LlmError, MeetingAnalysis, MeetingAnalyzer, create_default_analyzer
+from app.llm import LlmConnectionError, LlmError, MeetingAnalysis, MeetingAnalyzer, create_default_analyzer
 from app.output import (
     AUDIO_DIRNAME,
     KINDS,
@@ -51,7 +51,7 @@ TRANSCRIPTION_WORKERS = 3
 #: 文字起こしの進み具合を表示する間隔（秒）。10%進むごとにも表示する。
 PROGRESS_INTERVAL_SECONDS = 30
 
-#: 通信が切れた断片を送り直すまでの待ち時間（秒）。合計で約14分待つ。
+#: 通信が切れたとき、文字起こしの断片や要約を送り直すまでの待ち時間（秒）。合計で約14分待つ。
 #: PCを閉じてスリープすると通信が切れる。開いたあとネットワークが戻るまで待てるよう、間隔を延ばしていく。
 RETRY_DELAYS_SECONDS = (5, 15, 30, 60, 120, 300, 300)
 
@@ -884,7 +884,7 @@ def _write_analysis_result(
     emit("summarizing")
     started = time.monotonic()
     meeting_analyzer = analyzer if analyzer is not None else create_default_analyzer()
-    analysis = meeting_analyzer.analyze(transcript)
+    analysis = _analyze_with_retry(meeting_analyzer, transcript, report_status)
 
     _report_inferred_info(args, analysis, report_status)
     report_status("Markdownを書き出し中...")
@@ -907,6 +907,27 @@ def _write_analysis_result(
     report_status(f"会議ノートを保存しました: {output_path}（要約の所要 {_elapsed(started)}）")
     emit("note_saved", path=output_path)
     return output_path
+
+
+def _analyze_with_retry(
+    analyzer: MeetingAnalyzer, transcript: str, report_status: Callable[[str], None]
+) -> MeetingAnalysis:
+    """文字起こしを要約する。通信が切れたときは、文字起こしと同じ間隔で送り直す。
+
+    待っても回復しない失敗（キーの誤りや残高不足など）は送り直さない。
+    """
+    for delay in RETRY_DELAYS_SECONDS:
+        try:
+            return analyzer.analyze(transcript)
+        except LlmConnectionError as exc:
+            report_status(f"{exc}\n{_format_seconds(delay)}後に送り直します。")
+            time.sleep(delay)
+    try:
+        return analyzer.analyze(transcript)
+    except LlmConnectionError as exc:
+        raise LlmConnectionError(
+            f"{exc}（{len(RETRY_DELAYS_SECONDS)}回送り直しましたが、つながりませんでした）"
+        ) from exc
 
 
 def _emit_partial_transcript(path: Path) -> None:
