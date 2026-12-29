@@ -8,14 +8,17 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from anthropic import APIConnectionError as AnthropicApiConnectionError
 from anthropic import APIStatusError as AnthropicApiStatusError
 from anthropic import AuthenticationError as AnthropicAuthenticationError
+from anthropic import InternalServerError as AnthropicInternalServerError
+from anthropic import RateLimitError as AnthropicRateLimitError
 from httpx2 import RemoteProtocolError
 from openai import APIConnectionError
 from openai import AuthenticationError as OpenAiAuthenticationError
 from openai import InternalServerError, RateLimitError
 
-from app.llm import LlmError
+from app.llm import LlmConnectionError, LlmError
 from app.llm.anthropic import ClaudeMeetingAnalyzer
 from app.stt import SttConnectionError, SttError
 from app.stt.openai import OpenAiSttProvider
@@ -129,13 +132,41 @@ class OpenAiSttErrorTest(unittest.TestCase):
 class ClaudeAnalyzerErrorTest(unittest.TestCase):
     """Anthropicの失敗理由を、利用者が次の行動を取れる文言へ変換する。"""
 
-    def _analyze_raising(self, error: Exception) -> str:
+    def _error_from(self, error: Exception) -> LlmError:
         client = MagicMock()
         client.messages.create.side_effect = error
         analyzer = ClaudeMeetingAnalyzer(model="claude-test", client=client)
         with self.assertRaises(LlmError) as raised:
             analyzer.analyze("[A] 0.00s–1.00s: テストです")
-        return str(raised.exception)
+        return raised.exception
+
+    def _analyze_raising(self, error: Exception) -> str:
+        return str(self._error_from(error))
+
+    def test_reports_temporary_failures_as_retryable(self) -> None:
+        """通信の切断・サーバーのエラー（混雑の529を含む）・レート制限は、待てば回復しうる失敗として理由と一緒に伝える。"""
+        cases = {
+            "通信が切れました": AnthropicApiConnectionError(request=MagicMock()),
+            "529.*Overloaded": AnthropicInternalServerError(
+                "overloaded", response=_response(529), body={"error": {"message": "Overloaded"}}
+            ),
+            "レート制限.*per minute": AnthropicRateLimitError(
+                "slow down", response=_response(429), body={"error": {"message": "30,000 input tokens per minute"}}
+            ),
+        }
+        for expected, error in cases.items():
+            with self.subTest(expected=expected):
+                raised = self._error_from(error)
+                self.assertIsInstance(raised, LlmConnectionError)
+                self.assertRegex(str(raised), expected)
+
+    def test_does_not_resend_failures_that_waiting_cannot_fix(self) -> None:
+        """残高不足やキーの誤りは待っても直らないため、送り直す失敗にはしない。"""
+        for error in (
+            AnthropicApiStatusError("Your credit balance is too low", response=_response(400), body=None),
+            AnthropicAuthenticationError("bad key", response=_response(401), body=None),
+        ):
+            self.assertNotIsInstance(self._error_from(error), LlmConnectionError)
 
     def test_reports_insufficient_credit(self) -> None:
         """残高不足は、支払い設定を確認する案内として伝える。"""
