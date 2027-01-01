@@ -1,12 +1,16 @@
 name: PR Closed GIF
 
+# 公開リポジトリの pull_request_target は、GitHub が2026年12月2日から既定で止めているため、pull_request で動かす
 on:
-  pull_request_target:
+  pull_request:
     types: [closed]
 
 jobs:
   comment-gif:
-    if: github.event.pull_request.merged == true
+    # フォークからのPRでは、トークンが読み取りだけになりコメントできないため飛ばす
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       issues: write
